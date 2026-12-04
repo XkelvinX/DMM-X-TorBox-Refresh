@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.92
+// @version      0.93
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -22,6 +22,14 @@
 // @grant        GM_setClipboard
 // @connect      api.torbox.app
 // @connect      webdav.torbox.app
+// @connect      torbox.app
+// @connect      tb-cdn.cx
+// @connect      tb-cdn.io
+// @connect      tb-cdn.st
+// @connect      tb-cdn.pw
+// @connect      tb-cdn.sh
+// @connect      tb-cdn.to
+// @connect      tb-cdn.earth
 // ==/UserScript==
 
 /*
@@ -36,6 +44,17 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.93:
+ *   - Cascata completa de MediaInfo em 3 camadas: 1) snapshot do DMM (/api/torrents/mediainfo);
+ *     2) parser binário puro em JS para cabeçalhos MKV (EBML) e MP4 (ISOBMFF/moov) via HTTP Range
+ *     (~256 KB, sem WASM/CDNs externos) no link direto do TorBox para itens prontos (Torrents,
+ *     Usenet e WebDL), extraindo codec, resolução, duração, HDR10/HLG, perfil Dolby Vision (dvcC/dvvC),
+ *     áudios (BCP-47/PT-BR, canais, Atmos JOC) e legendas (inclusive PGS/Forced); 3) fallback
+ *     /v1/api/torrents/torrentinfo enriquecido com legendas externas e pistas do nome.
+ *   - Botão MI disponível em itens prontos de Torrents, Usenet e WebDL (inclusive em torbox.app),
+ *     aproveitando e alimentando o cache de link direto para abertura instantânea no Infuse.
+ *   - Declara @connect restrito aos domínios oficiais da CDN Hyperdrive do TorBox (tb-cdn.* / torbox.app).
  *
  * 0.92:
  *   - Reorganiza o painel flutuante em 3 abas compactas (Downloads, Buscar e Opções com acordeão
@@ -183,7 +202,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.92';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.93';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -207,6 +226,14 @@
   const ACCOUNT_TTL = 300000;
   const DIRECT_LINK_TTL = 600000;
   const VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|mov|avi|ts|m2ts|webm|mpg|mpeg)$/i;
+  const HASH40_RE = /^[a-f0-9]{40}$/i;
+  const AC3_CH = Object.freeze([2, 1, 2, 3, 3, 4, 4, 5]);
+  const PROBE_MKV_RE = /\.(?:mkv|mka|webm)$/i;
+  const PROBE_MP4_RE = /\.(?:mp4|m4v|mov)$/i;
+  const SUB_EXT_RE = /\.(?:srt|ass|ssa|sup|vtt|sub)$/i;
+  const PROBE_INITIAL_BYTES = 262144;
+  const PROBE_MAX_BYTES = 2 * 1024 * 1024;
+  const isProbeableContainer = name => PROBE_MKV_RE.test(String(name || '')) || PROBE_MP4_RE.test(String(name || ''));
   const POLL = 15000;
   const ACTIVE_POLL = 3000;
   const ACTIVE_WINDOW = 60000;
@@ -260,7 +287,7 @@
   const diagnostics = [];
   const mediaInfoCache = new Map();
   const directLinkCache = new Map();
-  const openMediaHashes = new Set();
+  const openMediaKeys = new Set();
   const openFilesKeys = new Set();
   const activeCardMap = new Map();
   const readyCardMap = new Map();
@@ -328,6 +355,7 @@
   const paused = () => read(PAUSE, false) === true;
   const visible = () => document.visibilityState !== 'hidden';
   const TEXT_ENCODER = new TextEncoder();
+  const TEXT_DECODER = new TextDecoder('utf-8');
   const toHex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 
   // ----------------------------------------------------------- Posicionamento
@@ -584,6 +612,73 @@
     return /^(?:por|pt|pt[-_]?br|pob)$/i.test(String(lang || '').trim()) ||
       /\b(?:portugu[eê]s|brazil|pt[-_ ]?br)\b/i.test(String(title || ''));
   }
+  function formatMediaRows(info, sourceLabel = '') {
+    if (!info) return null;
+    const rows = [];
+    if (sourceLabel) rows.push({ label: 'Fonte', value: sourceLabel, highlight: false });
+    const v = info.video;
+    if (v) {
+      const parts = [];
+      if (v.codec) parts.push(v.codec);
+      if (v.width > 0 && v.height > 0) parts.push(`${v.width}x${v.height}`);
+      if (v.dvProfile > 0) {
+        const suffix = v.dvProfile === 8 && v.dvCompat > 0 ? `.${v.dvCompat}` : '';
+        parts.push(`DV P${v.dvProfile}${suffix}`);
+      }
+      if (v.hdr10p) parts.push('HDR10+');
+      else if (v.hdr) parts.push(v.hdr);
+      if (parts.length) rows.push({ label: 'Vídeo', value: parts.join(' • '), highlight: false });
+    }
+    const audios = Array.isArray(info.audios) ? info.audios : [];
+    if (audios.length) {
+      const mapped = audios.map(a => {
+        const langRaw = String(a.lang || '').trim();
+        const titleRaw = String(a.title || '').trim();
+        const pt = isPtLang(langRaw, titleRaw);
+        const lang = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
+        const codec = String(a.codec || '').toUpperCase();
+        const ch = formatChannels(a.channels, a.layout);
+        const atmos = a.atmos || /atmos/i.test(`${a.profile || ''} ${titleRaw}`) ? ' Atmos' : '';
+        const detail = [codec, ch].filter(Boolean).join(' ');
+        return { pt, text: `${lang}${detail || atmos ? ` (${detail}${atmos})` : ''}` };
+      });
+      mapped.sort((a, b) => Number(b.pt) - Number(a.pt));
+      rows.push({
+        label: `Áudio (${audios.length})`,
+        value: mapped.slice(0, 6).map(x => x.text).join(', ') + (mapped.length > 6 ? ` +${mapped.length - 6}` : ''),
+        highlight: mapped.some(x => x.pt)
+      });
+    }
+    const subs = Array.isArray(info.subs) ? info.subs : [];
+    if (subs.length) {
+      const seen = new Set();
+      const list = [];
+      for (const s of subs) {
+        const langRaw = String(s.lang || '').trim();
+        const titleRaw = String(s.title || '').trim();
+        const pt = isPtLang(langRaw, titleRaw);
+        const base = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
+        const tag = [s.codec === 'PGS' || s.codec === 'VOBSUB' ? s.codec : '', s.forced ? 'Forced' : ''].filter(Boolean).join(' ');
+        const key = tag ? `${base} (${tag})` : base;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({ pt, key });
+      }
+      list.sort((a, b) => Number(b.pt) - Number(a.pt));
+      rows.push({
+        label: `Legendas (${subs.length})`,
+        value: list.slice(0, 8).map(x => x.key).join(', ') + (list.length > 8 ? ` +${list.length - 8}` : ''),
+        highlight: list.some(x => x.pt)
+      });
+    }
+    const dur = Number(info.duration);
+    if (Number.isFinite(dur) && dur > 0) {
+      const h = Math.floor(dur / 3600);
+      const m = Math.floor((dur % 3600) / 60);
+      rows.push({ label: 'Duração', value: h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m` : `${Math.max(1, Math.round(dur))}s`, highlight: false });
+    }
+    return rows.length > (sourceLabel ? 1 : 0) ? rows : null;
+  }
   function parseMediaInfo(payload) {
     const selected = payload?.SelectedFiles;
     if (!selected || typeof selected !== 'object') return null;
@@ -596,64 +691,526 @@
     }
     if (!mi) return null;
     const streams = mi.streams;
-    const video = streams.find(s => s.codec_type === 'video');
-    const audios = streams.filter(s => s.codec_type === 'audio');
-    const subs = streams.filter(s => s.codec_type === 'subtitle');
-    const rows = [];
-    if (video) {
-      const parts = [];
-      if (video.codec_name) parts.push(String(video.codec_name).toUpperCase());
-      if (video.width && video.height) parts.push(`${video.width}x${video.height}`);
-      const side = Array.isArray(video.side_data_list) ? video.side_data_list : [];
+    const v = streams.find(s => s.codec_type === 'video');
+    let video = null;
+    if (v) {
+      const side = Array.isArray(v.side_data_list) ? v.side_data_list : [];
       const dv = side.find(sd => Number(sd?.dv_profile) > 0);
-      if (dv) parts.push(`DV P${dv.dv_profile}`);
       const hasHdr10p = side.some(sd => /hdr10\+|2094|dynamic hdr/i.test(JSON.stringify(sd)));
-      if (hasHdr10p) parts.push('HDR10+');
-      else if (String(video.color_transfer || '').toLowerCase() === 'smpte2084') parts.push('HDR10');
-      if (parts.length) rows.push({ label: 'Vídeo', value: parts.join(' • '), highlight: false });
+      const tr = String(v.color_transfer || '').toLowerCase();
+      video = {
+        codec: v.codec_name ? String(v.codec_name).toUpperCase() : '',
+        width: Number(v.width) || 0,
+        height: Number(v.height) || 0,
+        dvProfile: dv ? Number(dv.dv_profile) : 0,
+        dvCompat: 0,
+        hdr10p: hasHdr10p,
+        hdr: tr === 'smpte2084' ? 'HDR10' : tr === 'arib-std-b67' ? 'HLG' : ''
+      };
     }
-    if (audios.length) {
-      const mapped = audios.map(s => {
-        const langRaw = String(s.tags?.language || '').trim();
-        const titleRaw = String(s.tags?.title || '').trim();
-        const pt = isPtLang(langRaw, titleRaw);
-        const lang = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
-        const codec = String(s.codec_name || '').toUpperCase();
-        const ch = formatChannels(s.channels, s.channel_layout);
-        const atmos = /atmos/i.test(`${s.profile || ''} ${titleRaw}`) ? ' Atmos' : '';
-        return { pt, text: `${lang} (${[codec, ch].filter(Boolean).join(' ')}${atmos})` };
-      });
-      mapped.sort((a, b) => Number(b.pt) - Number(a.pt));
-      rows.push({
-        label: `Áudio (${audios.length})`,
-        value: mapped.slice(0, 6).map(x => x.text).join(', ') + (mapped.length > 6 ? ` +${mapped.length - 6}` : ''),
-        highlight: mapped.some(x => x.pt)
-      });
+    return formatMediaRows({
+      video,
+      audios: streams.filter(s => s.codec_type === 'audio').map(s => ({
+        lang: s.tags?.language || '', title: s.tags?.title || '',
+        codec: s.codec_name || '', channels: s.channels, layout: s.channel_layout, profile: s.profile || ''
+      })),
+      subs: streams.filter(s => s.codec_type === 'subtitle').map(s => ({
+        lang: s.tags?.language || '', title: s.tags?.title || ''
+      })),
+      duration: parseFloat(mi.format?.duration)
+    });
+  }
+
+  // ------------------------------------------------ Probe MKV/MP4 via Range
+  function readUintBE(bytes, pos, len) {
+    let v = 0;
+    for (let i = 0; i < len; i++) v = v * 256 + bytes[pos + i];
+    return v;
+  }
+  const decodeUtf8 = (bytes, pos, len) => TEXT_DECODER.decode(bytes.subarray(pos, pos + len)).replace(/\0+$/, '').trim();
+  const readFourCC = (bytes, pos) => String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+  function parseDoviRecord(bytes, pos, len) {
+    if (len < 4) return null;
+    const dvProfile = (bytes[pos + 2] >> 1) & 0x7F;
+    const dvCompat = len >= 5 ? (bytes[pos + 4] >> 4) & 0x0F : 0;
+    return dvProfile > 0 ? { dvProfile, dvCompat } : null;
+  }
+  function readEbmlId(bytes, pos, end) {
+    if (pos >= end) return null;
+    const b0 = bytes[pos];
+    let len = 1, mask = 0x80;
+    while (len <= 4 && (b0 & mask) === 0) { mask >>= 1; len++; }
+    if (len > 4 || pos + len > end) return null;
+    return { id: readUintBE(bytes, pos, len), next: pos + len };
+  }
+  function readEbmlSize(bytes, pos, end) {
+    if (pos >= end) return null;
+    const b0 = bytes[pos];
+    let len = 1, mask = 0x80;
+    while (len <= 8 && (b0 & mask) === 0) { mask >>= 1; len++; }
+    if (len > 8 || pos + len > end) return null;
+    let val = b0 & ~mask;
+    let allOnes = val === (mask - 1);
+    for (let i = 1; i < len; i++) {
+      const b = bytes[pos + i];
+      if (b !== 0xFF) allOnes = false;
+      val = val * 256 + b;
     }
-    if (subs.length) {
-      const seen = new Set();
-      const list = [];
-      for (const s of subs) {
-        const langRaw = String(s.tags?.language || '').trim();
-        const titleRaw = String(s.tags?.title || '').trim();
-        const pt = isPtLang(langRaw, titleRaw);
-        const key = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
-        if (seen.has(key)) continue;
-        seen.add(key);
-        list.push({ pt, key });
+    return { size: allOnes ? -1 : val, next: pos + len };
+  }
+  function readEbmlFloat(bytes, pos, len) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + pos, len);
+    if (len === 4) return view.getFloat32(0);
+    if (len === 8) return view.getFloat64(0);
+    return 0;
+  }
+  function mapMkvCodec(codecId) {
+    const c = String(codecId || '').toUpperCase();
+    if (c === 'V_MPEGH/ISO/HEVC') return 'HEVC';
+    if (c === 'V_MPEG4/ISO/AVC') return 'H264';
+    if (c === 'V_AV1') return 'AV1';
+    if (c.startsWith('V_VP9')) return 'VP9';
+    if (c === 'V_MPEG2') return 'MPEG2';
+    if (c === 'A_TRUEHD') return 'TRUEHD';
+    if (c === 'A_EAC3') return 'EAC3';
+    if (c === 'A_AC3') return 'AC3';
+    if (c.startsWith('A_DTS/LOSSLESS')) return 'DTS-HD MA';
+    if (c.startsWith('A_DTS')) return 'DTS';
+    if (c.startsWith('A_AAC')) return 'AAC';
+    if (c === 'A_OPUS') return 'OPUS';
+    if (c === 'A_FLAC') return 'FLAC';
+    if (c.startsWith('A_PCM')) return 'PCM';
+    if (c === 'S_HDMV/PGS') return 'PGS';
+    if (c === 'S_VOBSUB') return 'VOBSUB';
+    if (c === 'S_TEXT/UTF8') return 'SRT';
+    if (c === 'S_TEXT/ASS' || c === 'S_TEXT/SSA') return 'ASS';
+    if (c === 'S_TEXT/WEBVTT') return 'VTT';
+    return c.replace(/^[VAS]_(?:MPEG[24]\/ISO\/)?/, '').split('/')[0];
+  }
+  function forEachEbmlChild(bytes, start, end, fn) {
+    let p = start;
+    while (p < end) {
+      const id = readEbmlId(bytes, p, end);
+      if (!id) break;
+      const sz = readEbmlSize(bytes, id.next, end);
+      if (!sz || sz.size < 0) break;
+      const childEnd = Math.min(end, sz.next + sz.size);
+      fn(id.id, sz.next, childEnd);
+      p = childEnd;
+    }
+  }
+  function parseEbmlSeekHead(bytes, start, end, seeks) {
+    forEachEbmlChild(bytes, start, end, (id, s, e) => {
+      if (id !== 0x4DBB) return;
+      let seekId = 0, seekPos = -1;
+      forEachEbmlChild(bytes, s, e, (cid, cs, ce) => {
+        const len = ce - cs;
+        if (cid === 0x53AB && len >= 1 && len <= 4) seekId = readUintBE(bytes, cs, len);
+        else if (cid === 0x53AC && len >= 1 && len <= 8) seekPos = readUintBE(bytes, cs, len);
+      });
+      if (seekId && seekPos >= 0 && !seeks.has(seekId)) seeks.set(seekId, seekPos);
+    });
+  }
+  function parseEbmlInfo(bytes, start, end) {
+    let scale = 1000000, dur = 0;
+    forEachEbmlChild(bytes, start, end, (id, s, e) => {
+      const len = e - s;
+      if (id === 0x2AD7B1 && len >= 1 && len <= 8) scale = readUintBE(bytes, s, len) || 1000000;
+      else if (id === 0x4489 && (len === 4 || len === 8)) dur = readEbmlFloat(bytes, s, len);
+    });
+    return dur > 0 ? (dur * scale) / 1e9 : 0;
+  }
+  function parseEbmlTracks(bytes, start, end) {
+    const out = { video: null, audios: [], subs: [] };
+    forEachEbmlChild(bytes, start, end, (id, s, e) => {
+      if (id !== 0xAE) return;
+      let type = 0, codec = '', lang = '', bcp47 = '', name = '', forced = false;
+      let width = 0, height = 0, transfer = 0, channels = 0, dovi = null;
+      forEachEbmlChild(bytes, s, e, (cid, cs, ce) => {
+        const len = ce - cs;
+        if (cid === 0x83 && len >= 1) type = readUintBE(bytes, cs, len);
+        else if (cid === 0x86) codec = decodeUtf8(bytes, cs, len);
+        else if (cid === 0x22B59C) lang = decodeUtf8(bytes, cs, len);
+        else if (cid === 0x22B59D) bcp47 = decodeUtf8(bytes, cs, len);
+        else if (cid === 0x536E) name = decodeUtf8(bytes, cs, len);
+        else if (cid === 0x55AA && len >= 1) forced = readUintBE(bytes, cs, len) !== 0;
+        else if (cid === 0xE0) {
+          forEachEbmlChild(bytes, cs, ce, (vid, vs, ve) => {
+            const vlen = ve - vs;
+            if (vid === 0xB0 && vlen >= 1) width = readUintBE(bytes, vs, vlen);
+            else if (vid === 0xBA && vlen >= 1) height = readUintBE(bytes, vs, vlen);
+            else if (vid === 0x55B0) {
+              forEachEbmlChild(bytes, vs, ve, (colId, colS, colE) => {
+                if (colId === 0x55BA && colE > colS) transfer = readUintBE(bytes, colS, colE - colS);
+              });
+            }
+          });
+        } else if (cid === 0xE1) {
+          forEachEbmlChild(bytes, cs, ce, (aid, as, ae) => {
+            if (aid === 0x9F && ae > as) channels = readUintBE(bytes, as, ae - as);
+          });
+        } else if (cid === 0x41E4) {
+          let mapType = 0, extra = null;
+          forEachEbmlChild(bytes, cs, ce, (mid, ms, me) => {
+            if (mid === 0x41E7 && me > ms && me - ms <= 8) mapType = readUintBE(bytes, ms, me - ms);
+            else if (mid === 0x41ED && me > ms) extra = bytes.subarray(ms, me);
+          });
+          if ((mapType === 0x64766343 || mapType === 0x64767643) && extra) dovi = parseDoviRecord(extra, 0, extra.length) || dovi;
+        }
+      });
+      const finalLang = bcp47 || (lang && lang.toLowerCase() !== 'und' ? lang : '');
+      const mapped = mapMkvCodec(codec);
+      if (type === 1 && !out.video) {
+        out.video = {
+          codec: mapped, width, height,
+          dvProfile: dovi?.dvProfile || 0, dvCompat: dovi?.dvCompat || 0,
+          hdr10p: false, hdr: transfer === 16 ? 'HDR10' : transfer === 18 ? 'HLG' : ''
+        };
+      } else if (type === 2) {
+        out.audios.push({ lang: finalLang, title: name, codec: mapped, channels, profile: '' });
+      } else if (type === 17) {
+        out.subs.push({ lang: finalLang, title: name, codec: mapped, forced });
       }
-      list.sort((a, b) => Number(b.pt) - Number(a.pt));
-      rows.push({
-        label: `Legendas (${subs.length})`,
-        value: list.slice(0, 8).map(x => x.key).join(', ') + (list.length > 8 ? ` +${list.length - 8}` : ''),
-        highlight: list.some(x => x.pt)
+    });
+    return out;
+  }
+  async function fetchRangeBytes(url, start, end) {
+    const headers = { Range: `bytes=${start}-${Math.max(start, end)}` };
+    const parseRes = (status, resHeaders, buf) => {
+      if (status !== 206 && status !== 200) throw error(`Probe HTTP ${status}`);
+      const ab = buf instanceof ArrayBuffer ? buf : ArrayBuffer.isView(buf) ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : null;
+      if (!ab || !ab.byteLength) throw error('Probe vazio');
+      if (status === 200 && ab.byteLength > PROBE_MAX_BYTES) throw error('Servidor ignorou Range');
+      const bytes = new Uint8Array(ab);
+      if (bytes[0] === 0x3C || bytes[0] === 0x7B) throw error('Resposta não binária');
+      const cr = String(resHeaders || '').match(/^content-range:\s*bytes\s+\d+-\d+\/(\d+)/im);
+      const totalSize = cr ? Number(cr[1]) : (status === 200 ? bytes.length : 0);
+      return { bytes, totalSize };
+    };
+    let gmRes = null, gmFailed = false;
+    try {
+      gmRes = await new Promise((resolve, reject) => {
+        let handle, settled = false;
+        const watchdog = setTimeout(() => {
+          settled = true; reject(error('Timeout probe'));
+          try { handle?.abort(); } catch { /* encerrada */ }
+        }, 20000);
+        const finish = fn => val => { if (!settled) { settled = true; clearTimeout(watchdog); fn(val); } };
+        handle = GM_xmlhttpRequest({
+          method: 'GET', url, headers, responseType: 'arraybuffer', anonymous: true, redirect: 'follow', timeout: 18000,
+          onload: finish(r => { recordResponse(url, r, 'Probe', true); resolve(r); }),
+          onerror: finish(() => reject(error('Erro probe'))),
+          ontimeout: finish(() => reject(error('Timeout probe'))),
+          onabort: finish(() => reject(error('Abort probe')))
+        });
       });
+    } catch {
+      gmFailed = true;
     }
-    const dur = parseFloat(mi.format?.duration);
-    if (Number.isFinite(dur) && dur > 0) {
-      rows.push({ label: 'Duração', value: `${Math.floor(dur / 3600)}h ${Math.floor((dur % 3600) / 60)}m`, highlight: false });
+    if (!gmFailed) return parseRes(gmRes.status, gmRes.responseHeaders, gmRes.response);
+    const r = await fetch(url, { headers, credentials: 'omit' });
+    const ab = await r.arrayBuffer();
+    return parseRes(r.status, r.headers.get('content-range') ? `content-range: ${r.headers.get('content-range')}` : '', ab);
+  }
+  async function probeMkvContainer(url, firstBytes, fileSize) {
+    if (firstBytes.length < 16 || firstBytes[0] !== 0x1A || firstBytes[1] !== 0x45 || firstBytes[2] !== 0xDF || firstBytes[3] !== 0xA3) return null;
+    const ebmlId = readEbmlId(firstBytes, 0, firstBytes.length);
+    const ebmlSz = ebmlId && readEbmlSize(firstBytes, ebmlId.next, firstBytes.length);
+    if (!ebmlSz || ebmlSz.size < 0) return null;
+    const segPos = ebmlSz.next + ebmlSz.size;
+    const segId = readEbmlId(firstBytes, segPos, firstBytes.length);
+    const segSz = segId && segId.id === 0x18538067 ? readEbmlSize(firstBytes, segId.next, firstBytes.length) : null;
+    if (!segSz) return null;
+    const segDataStart = segSz.next;
+    const seeks = new Map();
+    let duration = 0, tracks = null, pendingInfo = null, pendingTracks = null;
+    let p = segDataStart;
+    while (p < firstBytes.length) {
+      const id = readEbmlId(firstBytes, p, firstBytes.length);
+      if (!id || id.id === 0x1F43B675) break;
+      const sz = readEbmlSize(firstBytes, id.next, firstBytes.length);
+      if (!sz || sz.size < 0) break;
+      const elStart = sz.next, elEnd = elStart + sz.size;
+      if (id.id === 0x114D9B74 && elEnd <= firstBytes.length) parseEbmlSeekHead(firstBytes, elStart, elEnd, seeks);
+      else if (id.id === 0x1549A966) {
+        if (elEnd <= firstBytes.length) duration = parseEbmlInfo(firstBytes, elStart, elEnd);
+        else if (sz.size <= PROBE_MAX_BYTES) pendingInfo = { start: elStart, size: sz.size };
+      } else if (id.id === 0x1654AE6B) {
+        if (elEnd <= firstBytes.length) tracks = parseEbmlTracks(firstBytes, elStart, elEnd);
+        else if (sz.size <= PROBE_MAX_BYTES) { pendingTracks = { start: elStart, size: sz.size }; break; }
+      }
+      p = elEnd;
     }
-    return rows.length ? rows : null;
+    const fetchElemBody = async (absPos, expectedId, maxBytes = PROBE_INITIAL_BYTES) => {
+      const maxEnd = fileSize > 0 ? Math.min(fileSize - 1, absPos + maxBytes - 1) : absPos + maxBytes - 1;
+      const first = await fetchRangeBytes(url, absPos, maxEnd);
+      const b = first.bytes;
+      const eid = readEbmlId(b, 0, b.length);
+      const esz = eid && eid.id === expectedId ? readEbmlSize(b, eid.next, b.length) : null;
+      if (!esz || esz.size <= 0 || esz.size > PROBE_MAX_BYTES) return null;
+      const bodyStart = esz.next, bodyEnd = bodyStart + esz.size;
+      if (bodyEnd <= b.length) return { bytes: b, start: bodyStart, end: bodyEnd, fullChunk: b, baseOffset: absPos };
+      const rest = await fetchRangeBytes(url, absPos + bodyStart, absPos + bodyEnd - 1);
+      return { bytes: rest.bytes, start: 0, end: rest.bytes.length, fullChunk: null, baseOffset: absPos };
+    };
+    if (!tracks && pendingTracks) {
+      const extra = await fetchRangeBytes(url, pendingTracks.start, pendingTracks.start + pendingTracks.size - 1);
+      tracks = parseEbmlTracks(extra.bytes, 0, extra.bytes.length);
+    }
+    if (!tracks && seeks.has(0x1654AE6B)) {
+      const tAbs = segDataStart + seeks.get(0x1654AE6B);
+      const res = await fetchElemBody(tAbs, 0x1654AE6B, PROBE_INITIAL_BYTES);
+      if (res) {
+        tracks = parseEbmlTracks(res.bytes, res.start, res.end);
+        // Aproveita o mesmo Range se o bloco Info estiver adjacente no fim do arquivo.
+        if (!duration && seeks.has(0x1549A966) && res.fullChunk) {
+          const iAbs = segDataStart + seeks.get(0x1549A966);
+          const rel = iAbs - res.baseOffset;
+          if (rel >= 0 && rel + 8 < res.fullChunk.length) {
+            const iid = readEbmlId(res.fullChunk, rel, res.fullChunk.length);
+            const isz = iid && iid.id === 0x1549A966 ? readEbmlSize(res.fullChunk, iid.next, res.fullChunk.length) : null;
+            if (isz && isz.size > 0 && isz.next + isz.size <= res.fullChunk.length) {
+              duration = parseEbmlInfo(res.fullChunk, isz.next, isz.next + isz.size);
+            }
+          }
+        }
+      }
+    }
+    if (!duration && pendingInfo && pendingInfo.size <= 65536) {
+      const extra = await fetchRangeBytes(url, pendingInfo.start, pendingInfo.start + pendingInfo.size - 1);
+      duration = parseEbmlInfo(extra.bytes, 0, extra.bytes.length);
+    } else if (!duration && seeks.has(0x1549A966)) {
+      const iAbs = segDataStart + seeks.get(0x1549A966);
+      const res = await fetchElemBody(iAbs, 0x1549A966, 32768);
+      if (res) duration = parseEbmlInfo(res.bytes, res.start, res.end);
+    }
+    if (!tracks || (!tracks.video && !tracks.audios.length && !tracks.subs.length)) return null;
+    const rows = formatMediaRows({ ...tracks, duration }, 'Cabeçalho MKV (TorBox)');
+    return rows ? { rows } : null;
+  }
+  function readMp4Box(bytes, pos, end) {
+    const limit = Math.min(bytes.length, end);
+    if (pos + 8 > limit) return null;
+    const rawSize = readUintBE(bytes, pos, 4);
+    const type = readFourCC(bytes, pos + 4);
+    let size = rawSize, headerSize = 8;
+    if (rawSize === 1) {
+      if (pos + 16 > limit) return null;
+      size = readUintBE(bytes, pos + 8, 8);
+      headerSize = 16;
+    } else if (rawSize === 0) {
+      size = end - pos;
+    }
+    if (!Number.isFinite(size) || size < headerSize) return null;
+    return { type, size, headerSize, dataStart: pos + headerSize, end: pos + size };
+  }
+  function decodeMp4Lang(packed) {
+    const a = (packed >> 10) & 0x1F, b = (packed >> 5) & 0x1F, c = packed & 0x1F;
+    if (!a || !b || !c || a > 26 || b > 26 || c > 26) return '';
+    const lang = String.fromCharCode(a + 0x60, b + 0x60, c + 0x60);
+    return lang === 'und' ? '' : lang;
+  }
+  function mapMp4Codec(fourcc) {
+    const f = String(fourcc || '');
+    if (f === 'hvc1' || f === 'hev1' || f === 'dvh1' || f === 'dvhe') return 'HEVC';
+    if (f === 'avc1' || f === 'avc3') return 'H264';
+    if (f === 'av01') return 'AV1';
+    if (f === 'vp09') return 'VP9';
+    if (f === 'ec-3') return 'EAC3';
+    if (f === 'ac-3') return 'AC3';
+    if (f === 'mlpa') return 'TRUEHD';
+    if (f === 'mp4a') return 'AAC';
+    if (f === 'Opus') return 'OPUS';
+    if (f === 'fLaC') return 'FLAC';
+    if (/^dts/i.test(f)) return 'DTS';
+    if (f === 'tx3g') return 'TX3G';
+    if (f === 'wvtt') return 'VTT';
+    if (f === 'stpp') return 'TTML';
+    return f.toUpperCase();
+  }
+  function parseDec3Atmos(bytes, start, end) {
+    if (start + 2 > end) return { channels: 0, atmos: false };
+    const numIndSub = (bytes[start + 1] & 0x07) + 1;
+    let q = start + 2, maxCh = 0;
+    for (let i = 0; i < numIndSub && q + 3 <= end; i++) {
+      const acmod = (bytes[q + 1] >> 1) & 0x07;
+      const lfe = bytes[q + 1] & 1;
+      const ch = (AC3_CH[acmod] || 2) + lfe;
+      if (ch > maxCh) maxCh = ch;
+      const numDepSub = (bytes[q + 2] >> 1) & 0x0F;
+      q += numDepSub > 0 ? 4 : 3;
+    }
+    const atmos = q + 2 <= end && (bytes[q] & 0x01) === 1;
+    return { channels: maxCh, atmos };
+  }
+  function forEachMp4Box(bytes, start, end, fn) {
+    let p = start;
+    while (p + 8 <= end) {
+      const box = readMp4Box(bytes, p, end);
+      if (!box) break;
+      const clampedEnd = Math.min(end, box.end);
+      fn(box, clampedEnd);
+      p = clampedEnd;
+    }
+  }
+  function parseMp4Track(bytes, start, end) {
+    let handler = '', lang = '', elng = '', hdlrName = '', udtaName = '', stsdBox = null;
+    const scanMdia = (s, e) => forEachMp4Box(bytes, s, e, (box, ce) => {
+      if (box.type === 'mdhd') {
+        const ver = bytes[box.dataStart];
+        const off = box.dataStart + (ver === 1 ? 32 : 20);
+        if (off + 2 <= ce) lang = decodeMp4Lang(readUintBE(bytes, off, 2));
+      } else if (box.type === 'elng' && ce - box.dataStart > 4) {
+        elng = decodeUtf8(bytes, box.dataStart + 4, ce - box.dataStart - 4);
+      } else if (box.type === 'hdlr' && box.dataStart + 12 <= ce) {
+        handler = readFourCC(bytes, box.dataStart + 8);
+        if (box.dataStart + 24 < ce) {
+          let raw = decodeUtf8(bytes, box.dataStart + 24, ce - box.dataStart - 24);
+          if (raw && !/^(?:VideoHandler|SoundHandler|SubtitleHandler|GPAC ISO|Core Media)/i.test(raw)) hdlrName = raw;
+        }
+      } else if (box.type === 'minf') scanMinf(box.dataStart, ce);
+    });
+    const scanMinf = (s, e) => forEachMp4Box(bytes, s, e, (box, ce) => {
+      if (box.type === 'stbl') {
+        forEachMp4Box(bytes, box.dataStart, ce, (sb, sbe) => { if (sb.type === 'stsd') stsdBox = { s: sb.dataStart, e: sbe }; });
+      }
+    });
+    forEachMp4Box(bytes, start, end, (box, ce) => {
+      if (box.type === 'mdia') scanMdia(box.dataStart, ce);
+      else if (box.type === 'udta') {
+        forEachMp4Box(bytes, box.dataStart, ce, (ub, ube) => {
+          if ((ub.type === 'name' || ub.type === '\xA9nam') && ube > ub.dataStart) udtaName = decodeUtf8(bytes, ub.dataStart, ube - ub.dataStart);
+        });
+      }
+    });
+    if (!stsdBox || stsdBox.s + 16 > stsdBox.e) return null;
+    const entry = readMp4Box(bytes, stsdBox.s + 8, stsdBox.e);
+    if (!entry) return null;
+    const codec = mapMp4Codec(entry.type);
+    const finalLang = elng || lang;
+    const title = udtaName || hdlrName;
+    if (handler === 'vide') {
+      const width = entry.dataStart + 26 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 24, 2) : 0;
+      const height = entry.dataStart + 28 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 26, 2) : 0;
+      let dovi = null, hdr = '';
+      forEachMp4Box(bytes, entry.dataStart + 78, Math.min(stsdBox.e, entry.end), (sb, sbe) => {
+        if (sb.type === 'dvcC' || sb.type === 'dvvC') dovi = parseDoviRecord(bytes, sb.dataStart, sbe - sb.dataStart) || dovi;
+        else if (sb.type === 'colr' && sb.dataStart + 8 <= sbe && readFourCC(bytes, sb.dataStart) === 'nclx') {
+          const tr = readUintBE(bytes, sb.dataStart + 6, 2);
+          hdr = tr === 16 ? 'HDR10' : tr === 18 ? 'HLG' : hdr;
+        }
+      });
+      return {
+        kind: 'video',
+        data: { codec, width, height, dvProfile: dovi?.dvProfile || 0, dvCompat: dovi?.dvCompat || 0, hdr10p: false, hdr }
+      };
+    }
+    if (handler === 'soun') {
+      const ver = entry.dataStart + 10 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 8, 2) : 0;
+      let channels = entry.dataStart + 18 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 16, 2) : 0;
+      let atmos = false;
+      const subOff = entry.dataStart + (ver === 2 ? 64 : ver === 1 ? 44 : 28);
+      forEachMp4Box(bytes, subOff, Math.min(stsdBox.e, entry.end), (sb, sbe) => {
+        if (sb.type === 'dec3') {
+          const dec = parseDec3Atmos(bytes, sb.dataStart, sbe);
+          if (dec.channels > 0) channels = dec.channels;
+          if (dec.atmos) atmos = true;
+        } else if (sb.type === 'dac3' && sb.dataStart + 2 <= sbe) {
+          const acmod = (bytes[sb.dataStart + 1] >> 3) & 0x07;
+          const lfe = (bytes[sb.dataStart + 1] >> 2) & 1;
+          channels = (AC3_CH[acmod] || 2) + lfe;
+        }
+      });
+      return { kind: 'audio', data: { lang: finalLang, title, codec, channels, atmos, profile: '' } };
+    }
+    if (handler === 'sbtl' || handler === 'text' || handler === 'subt') {
+      return { kind: 'sub', data: { lang: finalLang, title, codec, forced: false } };
+    }
+    return null;
+  }
+  function parseMp4Moov(bytes, start, end) {
+    const out = { video: null, audios: [], subs: [], duration: 0 };
+    forEachMp4Box(bytes, start, end, (box, ce) => {
+      if (box.type === 'mvhd') {
+        const ver = bytes[box.dataStart];
+        const tsOff = box.dataStart + (ver === 1 ? 20 : 12);
+        const durLen = ver === 1 ? 8 : 4;
+        if (tsOff + 4 + durLen <= ce) {
+          const scale = readUintBE(bytes, tsOff, 4);
+          const dur = readUintBE(bytes, tsOff + 4, durLen);
+          if (scale > 0 && dur > 0) out.duration = dur / scale;
+        }
+      } else if (box.type === 'trak') {
+        const tr = parseMp4Track(bytes, box.dataStart, ce);
+        if (tr?.kind === 'video' && !out.video) out.video = tr.data;
+        else if (tr?.kind === 'audio') out.audios.push(tr.data);
+        else if (tr?.kind === 'sub') out.subs.push(tr.data);
+      }
+    });
+    if (!out.video && !out.audios.length && !out.subs.length) return null;
+    const rows = formatMediaRows(out, 'Cabeçalho MP4 (TorBox)');
+    return rows ? { rows } : null;
+  }
+  async function probeMp4Container(url, firstBytes, totalSize) {
+    let chunk = firstBytes, baseOffset = 0;
+    for (let hop = 0; hop < 4; hop++) {
+      let p = 0, jumpTo = 0;
+      while (p + 8 <= chunk.length) {
+        if (readUintBE(chunk, p, 4) === 1 && p + 16 > chunk.length) { jumpTo = baseOffset + p; break; }
+        const box = readMp4Box(chunk, p, chunk.length + 1e15);
+        if (!box) break;
+        if (box.type === 'moov') {
+          if (box.end <= chunk.length) return parseMp4Moov(chunk, box.dataStart, box.end);
+          if (box.size <= PROBE_MAX_BYTES) {
+            const moovChunk = await fetchRangeBytes(url, baseOffset + box.dataStart, baseOffset + box.end - 1);
+            return parseMp4Moov(moovChunk.bytes, 0, moovChunk.bytes.length);
+          }
+          return null;
+        }
+        if (box.end > chunk.length) { jumpTo = baseOffset + box.end; break; }
+        p = box.end;
+      }
+      if (!jumpTo || (totalSize > 0 && jumpTo >= totalSize)) break;
+      const nextEnd = totalSize > 0 ? Math.min(totalSize - 1, jumpTo + PROBE_INITIAL_BYTES - 1) : jumpTo + PROBE_INITIAL_BYTES - 1;
+      const nextRes = await fetchRangeBytes(url, jumpTo, nextEnd);
+      chunk = nextRes.bytes;
+      baseOffset = jumpTo;
+    }
+    return null;
+  }
+  async function probeRemoteContainer(item, chosenFile) {
+    const file = chosenFile || pickVideoFile(item?.files);
+    if (!file || !isProbeableContainer(file.name)) return null;
+    try {
+      const url = await requestDirectLink(item, file);
+      const end = file.size > 0 ? Math.min(PROBE_INITIAL_BYTES - 1, file.size - 1) : PROBE_INITIAL_BYTES - 1;
+      const first = await fetchRangeBytes(url, 0, end);
+      const b = first.bytes;
+      const total = first.totalSize || file.size || 0;
+      const isMkv = b.length >= 4 && b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3;
+      if (isMkv || PROBE_MKV_RE.test(file.name)) return await probeMkvContainer(url, b, total);
+      const isMp4 = b.length >= 8 && /^(?:ftyp|free|skip|wide|mdat|moov)$/.test(readFourCC(b, 4));
+      if (isMp4 || PROBE_MP4_RE.test(file.name)) return await probeMp4Container(url, b, total);
+      return null;
+    } catch { return null; }
+  }
+  function extractFilenameHints(name, videoName) {
+    const text = `${name || ''} ${videoName || ''}`;
+    const hints = [];
+    if (/\b(?:2160p|4k|uhd)\b/i.test(text)) hints.push('4K');
+    else if (/\b1080p\b/i.test(text)) hints.push('1080p');
+    if (/\b(?:hevc|x265|h\.?265)\b/i.test(text)) hints.push('HEVC');
+    else if (/\b(?:av1)\b/i.test(text)) hints.push('AV1');
+    else if (/\b(?:x264|h\.?264|avc)\b/i.test(text)) hints.push('H264');
+    if (/\b(?:dv|dovi|dolby\.?vision)\b/i.test(text)) hints.push('DV');
+    if (/\bhdr10(?:\+|[-._]?plus|p)\b/i.test(text)) hints.push('HDR10+');
+    else if (/\bhdr10?\b/i.test(text)) hints.push('HDR10');
+    if (/\batmos\b/i.test(text)) hints.push('Atmos');
+    if (/\btruehd\b/i.test(text)) hints.push('TrueHD');
+    else if (/\b(?:ddp|e-?ac-?3|eac3)\b/i.test(text)) hints.push('EAC3');
+    else if (/\bdts-?hd(?:\s*ma)?\b/i.test(text)) hints.push('DTS-HD');
+    if (/\b(?:dual|multi|pt[-_ ]?br|portugu[eê]s|dublado)\b/i.test(text)) hints.push('PT/Multi (no título)');
+    return [...new Set(hints)].join(' • ');
   }
   async function fetchTorBoxTorrentInfo(hash) {
     const key = keyNow();
@@ -666,11 +1223,23 @@
       if (!data) return null;
       const files = Array.isArray(data.files) ? data.files : [];
       const videos = videoFilesOf(files);
+      const extSubs = files.filter(f => SUB_EXT_RE.test(f.name));
       const rows = [{ label: 'Fonte', value: 'Sem MediaInfo no DMM — arquivos via TorBox', highlight: false }];
       const summary = [formatBytes(data.size),
         Number.isFinite(data.seeds) && data.seeds > 0 ? `${data.seeds} seeds` : '',
         Number.isFinite(data.peers) && data.peers > 0 ? `${data.peers} peers` : ''].filter(Boolean).join(' • ');
       if (summary) rows.push({ label: 'Torrent', value: summary, highlight: false });
+      const hints = extractFilenameHints(data.name, videos[0]?.name);
+      if (hints) rows.push({ label: 'Pistas no nome', value: hints, highlight: false });
+      if (extSubs.length) {
+        const ptSub = extSubs.some(f => isPtLang('', baseName(f.name)));
+        const subNames = extSubs.slice(0, 4).map(f => baseName(f.name)).join(' | ');
+        rows.push({
+          label: `Legendas externas (${extSubs.length})`,
+          value: subNames + (extSubs.length > 4 ? ` (+${extSubs.length - 4})` : ''),
+          highlight: ptSub
+        });
+      }
       const shown = (videos.length ? videos : files).slice(0, 5);
       if (shown.length) {
         const listText = shown.map(f => `${baseName(f.name)}${f.size ? ` (${formatBytes(f.size)})` : ''}`).join(' | ');
@@ -681,39 +1250,70 @@
           highlight: false
         });
       }
-      return rows.length > 1 ? { hash, rows } : null;
+      return rows.length > 1 ? { hash, rows, fallback: true } : null;
     } catch { return null; }
+  }
+  function cacheMediaResult(keys, res) {
+    if (!res) return;
+    for (const k of keys) {
+      if (!k) continue;
+      if (mediaInfoCache.size >= 64) mediaInfoCache.delete(mediaInfoCache.keys().next().value);
+      mediaInfoCache.set(k, res);
+    }
+  }
+  async function queryDmmSnapshot(hash) {
+    if (!IS_DMM || !hash) return { missing: true };
+    try {
+      const res = await fetch(`/api/torrents/mediainfo?hash=${hash}`, { credentials: 'same-origin' });
+      if (res.status === 404) return { missing: true };
+      if (res.status === 429) return { rateLimited: true, error: 'Limite temporário do DMM atingido. Tente novamente em instantes.' };
+      if (!res.ok) return { missing: true, error: `DMM: HTTP ${res.status}.` };
+      const data = await res.json();
+      const rows = parseMediaInfo(data);
+      return rows ? { hash, rows } : { missing: true };
+    } catch {
+      return { missing: true, error: 'Falha ao consultar MediaInfo no DMM.' };
+    }
+  }
+  async function fetchItemMediaInfo(item, allowProbe = true) {
+    const hash = item.kind === 'torrents' && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : '';
+    const cacheKey = allowProbe ? `${item.kind}:${item.id}` : `hash:${hash}`;
+    const cached = mediaInfoCache.get(cacheKey) || (hash && mediaInfoCache.get(hash));
+    if (cached && !(cached.fallback && allowProbe && item.ready)) return cached;
+    let dmmErr = '';
+    if (IS_DMM && hash) {
+      const snap = await queryDmmSnapshot(hash);
+      if (snap.rows) { cacheMediaResult([cacheKey, hash], snap); return snap; }
+      if (snap.rateLimited) return { error: snap.error };
+      if (snap.error) dmmErr = snap.error;
+    }
+    if (allowProbe && item.ready && keyNow() && !blockedAuth) {
+      const probed = await probeRemoteContainer(item);
+      if (probed?.rows) { cacheMediaResult([cacheKey, hash], probed); return probed; }
+    }
+    if (hash) {
+      const fb = await fetchTorBoxTorrentInfo(hash);
+      if (fb) { cacheMediaResult([cacheKey, hash], fb); return fb; }
+    }
+    return { error: dmmErr || 'Sem MediaInfo disponível para este arquivo.' };
   }
   async function fetchDmmMediaInfo(rawHashOrMagnet) {
     if (!IS_DMM) return { error: 'Disponível apenas no DMM.' };
     const hash = extractHash(rawHashOrMagnet);
     if (!hash) return { error: 'Hash/magnet inválido (precisa de 40 caracteres hex).' };
-    if (mediaInfoCache.has(hash)) return mediaInfoCache.get(hash);
-    try {
-      const res = await fetch(`/api/torrents/mediainfo?hash=${hash}`, { credentials: 'same-origin' });
-      let result = null;
-      let missingSnapshot = false;
-      if (res.status === 404) missingSnapshot = true;
-      else if (res.status === 429) result = { error: 'Limite temporário do DMM atingido. Tente novamente em instantes.' };
-      else if (!res.ok) result = { error: `DMM: HTTP ${res.status}.` };
-      else {
-        const data = await res.json();
-        const rows = parseMediaInfo(data);
-        if (rows) result = { hash, rows };
-        else missingSnapshot = true;
-      }
-      if (missingSnapshot) {
-        result = (await fetchTorBoxTorrentInfo(hash)) || { error: 'Sem snapshot de MediaInfo no DMM para este release.' };
-      }
-      if (res.status !== 429 && result) {
-        if (mediaInfoCache.size >= 64) mediaInfoCache.delete(mediaInfoCache.keys().next().value);
-        mediaInfoCache.set(hash, result);
-      }
-      return result;
-    } catch {
-      const fb = await fetchTorBoxTorrentInfo(hash);
-      return fb || { error: 'Falha ao consultar MediaInfo no DMM.' };
+    const cached = mediaInfoCache.get(hash);
+    const readyItem = liveReady.find(x => x.kind === 'torrents' && x.hash.toLowerCase() === hash);
+    if (cached && !(cached.fallback && readyItem)) return cached;
+    const snap = await queryDmmSnapshot(hash);
+    if (snap.rows) { cacheMediaResult([hash], snap); return snap; }
+    if (snap.rateLimited) return { error: snap.error };
+    if (readyItem && keyNow() && !blockedAuth) {
+      const probed = await probeRemoteContainer(readyItem);
+      if (probed?.rows) { cacheMediaResult([hash, `${readyItem.kind}:${readyItem.id}`], probed); return probed; }
     }
+    const fb = await fetchTorBoxTorrentInfo(hash);
+    if (fb) { cacheMediaResult([hash], fb); return fb; }
+    return { error: snap.error || 'Sem snapshot de MediaInfo no DMM para este release.' };
   }
   function renderMediaInfoRows(container, res) {
     container.replaceChildren();
@@ -1401,8 +2001,9 @@
       return s;
     }));
   }
-  function buildItemMediaButton(hash, card) {
-    const key = hash.toLowerCase();
+  function buildItemMediaButton(item, card, allowProbe = true) {
+    const hash = item.kind === 'torrents' && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : '';
+    const key = allowProbe ? `${item.kind}:${item.id}` : `hash:${hash}`;
     let slot = card.querySelector(':scope > .tbwd-mi-result');
     const ensureSlot = () => {
       if (!slot || !slot.isConnected) {
@@ -1416,24 +2017,25 @@
       return slot;
     };
     const btn = miniBtn('MI', async b => {
-      if (openMediaHashes.has(key)) {
-        openMediaHashes.delete(key);
+      if (openMediaKeys.has(key)) {
+        openMediaKeys.delete(key);
         if (slot) slot.hidden = true;
         return;
       }
-      openMediaHashes.add(key);
+      openMediaKeys.add(key);
       const box = ensureSlot();
       box.hidden = false;
       box.textContent = 'Consultando…';
       b.disabled = true;
-      const res = await fetchDmmMediaInfo(key);
+      const res = await fetchItemMediaInfo(item, allowProbe);
       if (b.isConnected) b.disabled = false;
-      if (openMediaHashes.has(key) && box.isConnected) renderMediaInfoRows(box, res);
+      if (openMediaKeys.has(key) && box.isConnected) renderMediaInfoRows(box, res);
     });
-    if (openMediaHashes.has(key) && mediaInfoCache.has(key)) {
+    const cached = mediaInfoCache.get(key) || (hash && mediaInfoCache.get(hash));
+    if (openMediaKeys.has(key) && cached) {
       const box = ensureSlot();
       box.hidden = false;
-      renderMediaInfoRows(box, mediaInfoCache.get(key));
+      renderMediaInfoRows(box, cached);
     }
     return btn;
   }
@@ -1501,8 +2103,11 @@
         miniBtn('Link', b => void copyDirectLink(item, b, videos[0]))
       );
     }
-    if (IS_DMM && item.kind === 'torrents' && /^[a-f0-9]{40}$/i.test(item.hash)) {
-      btns.appendChild(buildItemMediaButton(item.hash, card));
+    const canDmm = IS_DMM && item.kind === 'torrents' && HASH40_RE.test(item.hash);
+    const mainVid = videos.length ? pickVideoFile(item.files) : null;
+    const canProbe = item.ready && !!mainVid && isProbeableContainer(mainVid.name);
+    if (canDmm || canProbe) {
+      btns.appendChild(buildItemMediaButton(item, card, canProbe));
     }
     btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger'));
     card.append(top);
@@ -1528,7 +2133,7 @@
     if (item.kind === 'torrents') {
       if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b)));
       nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b)));
-      if (IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash)) nodes.push(buildItemMediaButton(item.hash, entry.card));
+      if (IS_DMM && HASH40_RE.test(item.hash)) nodes.push(buildItemMediaButton(item, entry.card, false));
     } else if (item.kind === 'usenet') {
       const isPaused = /paused|stopped/.test(st);
       nodes.push(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', entry.item.id, isPaused ? 'resume' : 'pause', b)));
@@ -1556,7 +2161,7 @@
         .filter(Boolean).join(' • ');
       const st = item.state.toLowerCase();
       const btnSig = item.kind === 'torrents'
-        ? `t:${/paused|stalled|stopped/.test(st) ? 1 : 0}:${IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash) ? item.hash.toLowerCase() : ''}`
+        ? `t:${/paused|stalled|stopped/.test(st) ? 1 : 0}:${IS_DMM && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : ''}`
         : item.kind === 'usenet' ? `u:${/paused|stopped/.test(st) ? 1 : 0}` : 'w';
       let entry = activeCardMap.get(key);
       if (!entry) {
@@ -1679,13 +2284,16 @@
     if (panelPrimaryBtn.textContent !== primaryLabel) panelPrimaryBtn.textContent = primaryLabel;
     const pauseLabel = paused() ? 'Retomar' : 'Pausar';
     if (panelPause.textContent !== pauseLabel) panelPause.textContent = pauseLabel;
-    panelPause.hidden = !hasKey;
-    panelSearchBox.hidden = !hasKey;
-    panelSearchNoKey.hidden = hasKey;
-    panelEventsBtn.hidden = !hasKey;
+    if (panelPause.hidden !== !hasKey) panelPause.hidden = !hasKey;
+    if (panelSearchBox.hidden !== !hasKey) panelSearchBox.hidden = !hasKey;
+    if (panelSearchNoKey.hidden !== hasKey) panelSearchNoKey.hidden = hasKey;
+    if (panelEventsBtn.hidden !== !hasKey) panelEventsBtn.hidden = !hasKey;
     if (!hasKey && openOptBox === 'events') closeOptionBoxes();
     renderPanelSections();
-    if (openOptBox === 'diag') panelDiagText.textContent = diagnosticsText();
+    if (openOptBox === 'diag') {
+      const diagTxt = diagnosticsText();
+      if (panelDiagText.textContent !== diagTxt) panelDiagText.textContent = diagTxt;
+    }
   }
   function openPanel() {
     if (!panel) return;
@@ -1710,7 +2318,7 @@
   function closePanel() {
     if (!panel) return;
     panel.hidden = true;
-    openMediaHashes.clear();
+    openMediaKeys.clear();
     openFilesKeys.clear();
     clearPanelCards();
     closeOptionBoxes();
@@ -1817,6 +2425,7 @@
     liveActive = []; liveReady = []; liveActiveSlots = 0;
     accountInfo = null; accountFetchedAt = 0; queuedItems = []; serverEvents = []; unifiedFallback = false;
     directLinkCache.clear();
+    mediaInfoCache.clear();
     clearPanelCards();
     clearTimeout(successTimer);
     for (const kind of KINDS) {
@@ -1901,8 +2510,8 @@
     setActiveTab('options');
     if (openOptBox !== 'diag') toggleOptionBox('diag');
   }
-  function recordResponse(url, res) {
-    const operation = url === DAV ? 'WebDAV'
+  function recordResponse(url, res, labelOverride = '', isBinary = false) {
+    const operation = labelOverride || (url === DAV ? 'WebDAV'
       : url.includes('/downloads/mylist') ? 'Downloads'
       : url.includes('/downloads/search') ? 'Busca'
       : url.includes('/notifications/') ? 'Eventos'
@@ -1912,9 +2521,12 @@
       : url.includes('/control') ? 'Controle'
       : url.includes('/requestdl') ? 'Link'
       : url.includes('/webdl/') ? 'WebDL'
-      : url.includes('/usenet/') ? 'Usenet' : 'Torrents';
-    const text = String(res.responseText || '').trim();
-    const format = /^[{[]/.test(text) ? 'JSON' : /<html\b/i.test(text) ? 'HTML' : 'outro';
+      : url.includes('/usenet/') ? 'Usenet' : 'Torrents');
+    let format = 'binário';
+    if (!isBinary && !(res.response instanceof ArrayBuffer) && !ArrayBuffer.isView(res.response)) {
+      const text = String(res.responseText || '').trim();
+      format = /^[{[]/.test(text) ? 'JSON' : /<html\b/i.test(text) ? 'HTML' : 'outro';
+    }
     // finalUrl indica se o gerenciador expõe o destino após redirecionamentos.
     const final = url === DAV ? `; finalUrl ${res.finalUrl ? 'informado' : 'ausente'}` : '';
     diagnostics.push(`${operation}: HTTP ${res.status || 0}; formato ${format}${final}`);
@@ -2299,7 +2911,7 @@
     return (item.progress === 1 || item.cached === true) &&
       !/error|failed|cancel|expired|missingfiles|dead|deleted|removed|downloading|metadl|checking|processing|repair|unpack|extract|verif|moving/.test(st);
   }
-  function normalizeDownloadItem(item, kind) {
+  function normalizeDownloadItem(item, kind, isReady = ready(item)) {
     return {
       kind,
       id: item.id,
@@ -2310,6 +2922,7 @@
       speed: Number(item.download_speed) || 0,
       eta: Number(item.eta) || 0,
       state: String(item.download_state || ''),
+      ready: isReady,
       active: item.active === true,
       airlocked: item.airlocked === true,
       created_at: String(item.created_at || ''),
@@ -2329,9 +2942,9 @@
         const isReady = ready(item);
         const st = String(item.download_state || '').toLowerCase();
         const isDead = /error|failed|cancel|expired|missingfiles|dead|deleted|removed/.test(st);
-        if (isReady) readyList.push(normalizeDownloadItem(item, kind));
+        if (isReady) readyList.push(normalizeDownloadItem(item, kind, true));
         if (!isDead && (item.active === true || (!isReady && item.download_finished !== true && item.active !== false))) {
-          activeList.push(normalizeDownloadItem(item, kind));
+          activeList.push(normalizeDownloadItem(item, kind, false));
         }
       }
     }
