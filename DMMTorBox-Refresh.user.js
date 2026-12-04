@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.91
+// @version      0.92
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -36,6 +36,16 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.92:
+ *   - Reorganiza o painel flutuante em 3 abas compactas (Downloads, Buscar e Opções com acordeão
+ *     exclusivo), reduzindo a rolagem e mantendo as ações principais sempre visíveis no iPhone.
+ *   - Atualização incremental por item nos cards do painel (sem reconstrução completa a cada 3 s):
+ *     preserva consultas MediaInfo em andamento, seletores de episódios abertos, scroll e botões.
+ *   - Cache curto de links diretos (10 min) e fallback síncrono com link real <a href="infuse://">
+ *     no card para garantir abertura confiável no Safari iOS mesmo quando o gesto expira após rede.
+ *   - Corrige normalização de tiers de Remux em séries (/show/): degrada Tiers 1–3 para Tiers 1–2
+ *     e evita regex vazio para Tier 3 inexistente no Sonarr, eliminando loops de re-sync do #query.
  *
  * 0.91:
  *   - Seletor inline de episódios/arquivos em Season Packs no botão ▶ Infuse e cópia de link
@@ -173,7 +183,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.91';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.92';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -195,6 +205,7 @@
     2: { name: 'Pro', slots: 10 }
   });
   const ACCOUNT_TTL = 300000;
+  const DIRECT_LINK_TTL = 600000;
   const VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|mov|avi|ts|m2ts|webm|mpg|mpeg)$/i;
   const POLL = 15000;
   const ACTIVE_POLL = 3000;
@@ -248,8 +259,11 @@
   const pendingByKind = { torrents: emptyPending(), usenet: emptyPending(), webdl: emptyPending() };
   const diagnostics = [];
   const mediaInfoCache = new Map();
+  const directLinkCache = new Map();
   const openMediaHashes = new Set();
   const openFilesKeys = new Set();
+  const activeCardMap = new Map();
+  const readyCardMap = new Map();
   let pollTicket = null;
   let pollInvalidated = false;
   let pollHeartbeat = null;
@@ -272,10 +286,15 @@
   let revision = 0;
   let button;
   let labelNode;
-  let panel, panelAccount, panelDetail, panelSearchBox, panelSearchInput, panelSearchOut;
-  let panelSections, panelEventsBox, panelEventsOut, panelPrefsBox, panelPrefsFields;
+  let panel, panelTabBtns, panelTabPanels, panelAccount, panelDetail, panelPrimaryBtn, panelPause;
+  let panelSections, secActive, secActiveTitle, secActiveList, secQueued, secQueuedTitle, secQueuedList, secReady, secReadyList, secEmpty;
+  let panelSearchBox, panelSearchNoKey, panelSearchInput, panelSearchOut;
   let panelMediaBox, panelMediaInput, panelMediaOut;
-  let panelPause, panelEventsBtn, panelDiag, panelDiagText, panelCopy;
+  let panelOptBtns, panelOptBoxes, panelEventsBtn, panelEventsOut, panelPrefsFields, panelPrefsHint, panelDiagText, panelCopy;
+  let activeTab = 'downloads';
+  let openOptBox = '';
+  let lastAccountSig = '';
+  let lastQueuedSig = '';
   let liveActive = [];
   let liveReady = [];
   let liveActiveSlots = 0;
@@ -779,11 +798,32 @@
       if (btn) { btn.disabled = false; btn.textContent = prevText; }
     }
   }
+  function directLinkKey(item, file) {
+    return `${item.kind}:${item.id}:${file.id}`;
+  }
+  function cachedDirectLink(item, chosenFile) {
+    const file = chosenFile || pickVideoFile(item.files);
+    if (!file) return null;
+    const cacheKey = directLinkKey(item, file);
+    const hit = directLinkCache.get(cacheKey);
+    if (!hit) return null;
+    if (Date.now() - hit.at > DIRECT_LINK_TTL) {
+      directLinkCache.delete(cacheKey);
+      return null;
+    }
+    return { url: hit.url, file };
+  }
+  function rememberDirectLink(item, file, url) {
+    if (directLinkCache.size >= 32) directLinkCache.delete(directLinkCache.keys().next().value);
+    directLinkCache.set(directLinkKey(item, file), { url, at: Date.now() });
+  }
   async function requestDirectLink(item, chosenFile) {
     const key = keyNow();
     if (!key) throw error('API key não configurada.');
     const file = chosenFile || pickVideoFile(item.files);
     if (!file) throw error('Nenhum arquivo disponível neste item.');
+    const hit = cachedDirectLink(item, file);
+    if (hit) return hit.url;
     const paramByKind = { torrents: 'torrent_id', usenet: 'usenet_id', webdl: 'web_id' };
     const idParam = paramByKind[item.kind];
     if (!idParam) throw error('Tipo de item não suportado.');
@@ -794,43 +834,84 @@
     if (body?.success !== true || typeof body.data !== 'string' || !/^https?:\/\//i.test(body.data)) {
       throw error(body?.detail || 'Link direto indisponível.');
     }
+    rememberDirectLink(item, file, body.data);
     return body.data;
   }
-  async function openInInfuse(item, btn, chosenFile) {
+  function triggerInfuseHref(infuseHref) {
+    const a = document.createElement('a');
+    a.href = infuseHref;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  function showInfuseLink(card, infuseHref, fileName) {
+    if (!card || !card.isConnected) return;
+    let bar = card.querySelector(':scope > .tbwd-infuse-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'tbwd-infuse-bar';
+      card.appendChild(bar);
+    }
+    const link = document.createElement('a');
+    link.className = 'tbwd-mini tbwd-mini-primary tbwd-infuse-link';
+    link.href = infuseHref;
+    link.rel = 'noopener';
+    link.textContent = fileName ? `Abrir ${fileName} no Infuse ↗` : 'Abrir no Infuse ↗';
+    const close = miniBtn('×', () => bar.remove());
+    close.setAttribute('aria-label', 'Fechar link do Infuse');
+    bar.replaceChildren(link, close);
+  }
+  async function openInInfuse(item, btn, chosenFile, card) {
+    const file = chosenFile || pickVideoFile(item.files);
+    if (!file) { notify('Nenhum arquivo disponível neste item.'); return; }
+    const hit = cachedDirectLink(item, file);
+    if (hit) {
+      // Caminho síncrono dentro do gesto do usuário: Safari iOS aceita o esquema infuse:// sem bloquear.
+      const infuseHref = `infuse://x-callback-url/play?url=${encodeURIComponent(hit.url)}`;
+      showInfuseLink(card, infuseHref, chosenFile ? baseName(file.name) : '');
+      triggerInfuseHref(infuseHref);
+      notify('Abrindo no Infuse…');
+      return;
+    }
     const prevText = btn?.textContent || '';
     if (btn) { btn.disabled = true; btn.textContent = '...'; }
     try {
-      const url = await requestDirectLink(item, chosenFile);
-      const a = document.createElement('a');
-      a.href = `infuse://x-callback-url/play?url=${encodeURIComponent(url)}`;
-      a.rel = 'noopener';
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      notify('Abrindo no Infuse…');
+      const url = await requestDirectLink(item, file);
+      const infuseHref = `infuse://x-callback-url/play?url=${encodeURIComponent(url)}`;
+      showInfuseLink(card, infuseHref, chosenFile ? baseName(file.name) : '');
+      triggerInfuseHref(infuseHref);
+      notify('Link pronto — se o Infuse não abrir, toque em "Abrir no Infuse ↗".');
     } catch (e) {
       notify(e?.message || 'Falha ao solicitar link para o Infuse.');
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = prevText; }
     }
   }
   async function copyDirectLink(item, btn, chosenFile) {
+    const file = chosenFile || pickVideoFile(item.files);
+    if (!file) { notify('Nenhum arquivo disponível neste item.'); return; }
     const prevText = btn?.textContent || '';
-    if (btn) { btn.disabled = true; btn.textContent = '...'; }
-    try {
-      const url = await requestDirectLink(item, chosenFile);
+    const finishCopy = async url => {
       const copied = await copyText(url);
       notify(copied ? 'Link direto copiado para a área de transferência.' : 'Não foi possível copiar o link.');
-      if (btn) {
+      if (btn && btn.isConnected) {
         btn.textContent = copied ? 'Copiado' : prevText;
         setTimeout(() => { if (btn.isConnected) btn.textContent = prevText; }, 1600);
       }
+    };
+    const hit = cachedDirectLink(item, file);
+    if (hit) { await finishCopy(hit.url); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    try {
+      const url = await requestDirectLink(item, file);
+      await finishCopy(url);
     } catch (e) {
       notify(e?.message || 'Falha ao gerar link direto.');
-      if (btn) btn.textContent = prevText;
+      if (btn && btn.isConnected) btn.textContent = prevText;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && btn.isConnected) btn.disabled = false;
     }
   }
   async function runLibrarySearch() {
@@ -974,23 +1055,84 @@
       button?.focus();
     });
     header.append(title, closeBtn);
-    const body = document.createElement('div');
-    body.className = 'tbwd-body';
+
+    const tablist = document.createElement('div');
+    tablist.className = 'tbwd-tabs';
+    tablist.setAttribute('role', 'tablist');
+    panelTabBtns = {};
+    panelTabPanels = {};
+    const makeTab = (id, label) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tbwd-tab';
+      b.dataset.tbwdTab = id;
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', id === activeTab ? 'true' : 'false');
+      b.textContent = label;
+      b.addEventListener('click', event => { event.stopPropagation(); setActiveTab(id); });
+      panelTabBtns[id] = b;
+      tablist.appendChild(b);
+      const p = document.createElement('div');
+      p.className = 'tbwd-tabpanel';
+      p.dataset.tbwdTabpanel = id;
+      p.setAttribute('role', 'tabpanel');
+      p.hidden = id !== activeTab;
+      panelTabPanels[id] = p;
+      return p;
+    };
+    const tabDownloads = makeTab('downloads', 'Downloads');
+    const tabSearch = makeTab('search', 'Buscar');
+    const tabOptions = makeTab('options', 'Opções');
+
+    // Aba Downloads: conta, status, ações rápidas e seções incrementais
     panelAccount = document.createElement('div');
     panelAccount.className = 'tbwd-account';
     panelAccount.hidden = true;
     panelDetail = document.createElement('p');
     panelDetail.className = 'tbwd-detail';
     panelDetail.setAttribute('aria-live', 'polite');
+    const quickBar = document.createElement('div');
+    quickBar.className = 'tbwd-quick-bar';
+    panelPrimaryBtn = action('Verificar e atualizar', requestManual, true, 'primary');
+    panelPause = action('Pausar', togglePause, false);
+    quickBar.append(panelPrimaryBtn, panelPause);
+    panelSections = document.createElement('div');
+    panelSections.className = 'tbwd-sections';
+    const makeSec = heading => {
+      const sec = document.createElement('div');
+      sec.className = 'tbwd-sec';
+      sec.hidden = true;
+      const h = document.createElement('div');
+      h.className = 'tbwd-sec-title';
+      h.textContent = heading;
+      const list = document.createElement('div');
+      list.className = 'tbwd-sec-list';
+      sec.append(h, list);
+      return { sec, h, list };
+    };
+    ({ sec: secActive, h: secActiveTitle, list: secActiveList } = makeSec('Em andamento'));
+    ({ sec: secQueued, h: secQueuedTitle, list: secQueuedList } = makeSec('Na fila'));
+    ({ sec: secReady, list: secReadyList } = makeSec('Prontos recentes'));
+    secEmpty = document.createElement('div');
+    secEmpty.className = 'tbwd-mi-msg';
+    secEmpty.textContent = 'Nenhum download ativo ou recente listado.';
+    secEmpty.hidden = true;
+    panelSections.append(secActive, secQueued, secReady, secEmpty);
+    tabDownloads.append(panelAccount, panelDetail, quickBar, panelSections);
+
+    // Aba Buscar: busca na biblioteca TorBox + MediaInfo manual (DMM)
     panelSearchBox = document.createElement('div');
     panelSearchBox.className = 'tbwd-search-box';
     panelSearchBox.hidden = true;
+    const sHead = document.createElement('div');
+    sHead.className = 'tbwd-sec-title';
+    sHead.textContent = 'Biblioteca TorBox';
     const sRow = document.createElement('div');
     sRow.className = 'tbwd-mi-form';
     panelSearchInput = document.createElement('input');
     panelSearchInput.type = 'search';
     panelSearchInput.className = 'tbwd-mi-input';
-    panelSearchInput.placeholder = 'Buscar na biblioteca TorBox…';
+    panelSearchInput.placeholder = 'Buscar filme, série ou arquivo…';
     panelSearchInput.setAttribute('aria-label', 'Buscar na biblioteca TorBox');
     panelSearchInput.addEventListener('keydown', event => {
       if (event.key === 'Enter') { event.preventDefault(); void runLibrarySearch(); }
@@ -1000,42 +1142,20 @@
     sRow.append(panelSearchInput, sGo, sClr);
     panelSearchOut = document.createElement('div');
     panelSearchOut.className = 'tbwd-search-out';
-    panelSearchBox.append(sRow, panelSearchOut);
-    panelSections = document.createElement('div');
-    panelSections.className = 'tbwd-sections';
-    panelPause = action('', togglePause, false);
-    panelEventsBtn = action('Eventos TorBox', toggleEventsBox, false);
-    const actions = document.createElement('div');
-    actions.className = 'tbwd-actions';
-    const actionNodes = [
-      action('Verificar e atualizar agora', requestManual, true, 'primary'),
-      panelPause,
-      panelEventsBtn
-    ];
-    if (IS_DMM) {
-      actionNodes.push(
-        action('Consultar MediaInfo (DMM)', toggleMediaLookup, false),
-        action('Preferências', togglePrefsBox, false)
-      );
-    }
-    actionNodes.push(
-      action('Definir/trocar API key', configure),
-      action('Ver diagnóstico', toggleDiagnostics, false),
-      action('Apagar chave armazenada', forget, true, 'danger')
-    );
-    actions.append(...actionNodes);
-    panelEventsBox = document.createElement('div');
-    panelEventsBox.className = 'tbwd-mi-box';
-    panelEventsBox.dataset.tbwdBox = 'events';
-    panelEventsBox.hidden = true;
-    panelEventsOut = document.createElement('div');
-    panelEventsOut.className = 'tbwd-ev-list';
-    panelEventsBox.appendChild(panelEventsOut);
+    panelSearchBox.append(sHead, sRow, panelSearchOut);
+    panelSearchNoKey = document.createElement('div');
+    panelSearchNoKey.className = 'tbwd-mi-msg';
+    panelSearchNoKey.textContent = 'Configure sua API key do TorBox na aba Opções para buscar na biblioteca.';
+    panelSearchNoKey.hidden = true;
+    tabSearch.append(panelSearchBox, panelSearchNoKey);
+
     if (IS_DMM) {
       panelMediaBox = document.createElement('div');
       panelMediaBox.className = 'tbwd-mi-box';
       panelMediaBox.dataset.tbwdBox = 'mediainfo';
-      panelMediaBox.hidden = true;
+      const mHead = document.createElement('div');
+      mHead.className = 'tbwd-sec-title';
+      mHead.textContent = 'MediaInfo do release (DMM)';
       const row = document.createElement('div');
       row.className = 'tbwd-mi-form';
       panelMediaInput = document.createElement('input');
@@ -1057,12 +1177,30 @@
       row.append(panelMediaInput, pasteBtn, goBtn);
       panelMediaOut = document.createElement('div');
       panelMediaOut.className = 'tbwd-mi-result';
-      panelMediaBox.append(row, panelMediaOut);
+      panelMediaBox.append(mHead, row, panelMediaOut);
+      tabSearch.appendChild(panelMediaBox);
+    }
 
-      panelPrefsBox = document.createElement('div');
-      panelPrefsBox.className = 'tbwd-mi-box';
-      panelPrefsBox.dataset.tbwdBox = 'prefs';
-      panelPrefsBox.hidden = true;
+    // Aba Opções: acordeão exclusivo (Preferências, Eventos, Diagnóstico) + chave
+    panelOptBtns = {};
+    panelOptBoxes = {};
+    const optGroup = document.createElement('div');
+    optGroup.className = 'tbwd-actions';
+    const addAccordion = (id, label, box) => {
+      const b = action(label, () => toggleOptionBox(id), false);
+      b.dataset.tbwdOpt = id;
+      b.setAttribute('aria-expanded', 'false');
+      box.dataset.tbwdBox = id;
+      box.hidden = true;
+      panelOptBtns[id] = b;
+      panelOptBoxes[id] = box;
+      optGroup.append(b, box);
+      return b;
+    };
+
+    if (IS_DMM) {
+      const prefsBox = document.createElement('div');
+      prefsBox.className = 'tbwd-mi-box tbwd-opt-panel';
       const mkSelect = (label, opts) => {
         const wrap = document.createElement('label');
         wrap.className = 'tbwd-pref-row';
@@ -1081,7 +1219,11 @@
       const fFmt = mkSelect('Formato padrão', [['web', 'WEB-DL'], ['remux', 'Remux'], ['', 'Nenhum']]);
       const fTier = mkSelect('Tier padrão', [['1', 'Tier 1'], ['2', 'Tier 2'], ['3', 'Tier 3'], ['12', 'Tiers 1–2'], ['123', 'Tiers 1–3']]);
       const fHdr = mkSelect('HDR padrão', [['dv', 'Dolby Vision'], ['hdr10p', 'HDR10+'], ['', 'Nenhum']]);
-      fFmt.sel.addEventListener('change', () => { fTier.sel.disabled = !fFmt.sel.value; });
+      panelPrefsHint = document.createElement('div');
+      panelPrefsHint.className = 'tbwd-pref-hint';
+      panelPrefsHint.hidden = true;
+      fFmt.sel.addEventListener('change', () => { fTier.sel.disabled = !fFmt.sel.value; updatePrefsHint(); });
+      fTier.sel.addEventListener('change', updatePrefsHint);
       const tbWrap = document.createElement('label');
       tbWrap.className = 'tbwd-pref-check';
       const tbChk = document.createElement('input');
@@ -1102,19 +1244,34 @@
         miniBtn('Restaurar padrão', () => resetPrefsFromUi())
       );
       panelPrefsFields = { fmt: fFmt.sel, tier: fTier.sel, hdr: fHdr.sel, tb: tbChk, moreTarget: moreInp };
-      panelPrefsBox.append(fFmt.wrap, fTier.wrap, fHdr.wrap, tbWrap, moreWrap, pBtns);
+      prefsBox.append(fFmt.wrap, fTier.wrap, panelPrefsHint, fHdr.wrap, tbWrap, moreWrap, pBtns);
+      addAccordion('prefs', 'Preferências de filtro', prefsBox);
     }
-    panelDiag = document.createElement('div');
-    panelDiag.className = 'tbwd-diag';
-    panelDiag.hidden = true;
+
+    const eventsBox = document.createElement('div');
+    eventsBox.className = 'tbwd-mi-box tbwd-opt-panel';
+    panelEventsOut = document.createElement('div');
+    panelEventsOut.className = 'tbwd-ev-list';
+    eventsBox.appendChild(panelEventsOut);
+    panelEventsBtn = addAccordion('events', 'Eventos TorBox', eventsBox);
+
+    const diagBox = document.createElement('div');
+    diagBox.className = 'tbwd-diag tbwd-opt-panel';
     panelDiagText = document.createElement('pre');
     panelCopy = action('Copiar diagnóstico', copyDiagnostics, false);
-    panelDiag.append(panelDiagText, panelCopy);
-    body.append(panelAccount, panelDetail, panelSearchBox, panelSections, actions, panelEventsBox);
-    if (panelMediaBox) body.appendChild(panelMediaBox);
-    if (panelPrefsBox) body.appendChild(panelPrefsBox);
-    body.appendChild(panelDiag);
-    panel.append(header, body);
+    diagBox.append(panelDiagText, panelCopy);
+    addAccordion('diag', 'Ver diagnóstico', diagBox);
+
+    optGroup.append(
+      action('Definir/trocar API key', configure),
+      action('Apagar chave armazenada', forget, true, 'danger')
+    );
+    tabOptions.appendChild(optGroup);
+
+    const body = document.createElement('div');
+    body.className = 'tbwd-body';
+    body.append(tabDownloads, tabSearch, tabOptions);
+    panel.append(header, tablist, body);
     document.body.appendChild(panel);
     document.addEventListener('pointerdown', event => {
       if (panelOpen() && !panel.contains(event.target) && !button.contains(event.target)) closePanel();
@@ -1123,15 +1280,52 @@
       if (event.key === 'Escape' && panelOpen()) { closePanel(); button.focus(); }
     });
   }
-  function toggleMediaLookup() {
-    if (!panelMediaBox) return;
-    panelMediaBox.hidden = !panelMediaBox.hidden;
-    if (!panelMediaBox.hidden) panelMediaInput?.focus();
+  function setActiveTab(tab) {
+    if (!panelTabPanels?.[tab]) return;
+    activeTab = tab;
+    for (const [id, b] of Object.entries(panelTabBtns)) {
+      b.setAttribute('aria-selected', id === tab ? 'true' : 'false');
+    }
+    for (const [id, p] of Object.entries(panelTabPanels)) {
+      p.hidden = id !== tab;
+    }
+    renderPanel();
   }
-  function toggleEventsBox() {
-    if (!panelEventsBox) return;
-    panelEventsBox.hidden = !panelEventsBox.hidden;
-    if (!panelEventsBox.hidden) void fetchServerEvents();
+  function closeOptionBoxes() {
+    openOptBox = '';
+    if (!panelOptBoxes) return;
+    for (const [id, box] of Object.entries(panelOptBoxes)) {
+      box.hidden = true;
+      panelOptBtns[id]?.setAttribute('aria-expanded', 'false');
+    }
+  }
+  function toggleOptionBox(id) {
+    if (!panelOptBoxes?.[id]) return;
+    const willOpen = openOptBox !== id;
+    closeOptionBoxes();
+    if (!willOpen) return;
+    openOptBox = id;
+    panelOptBoxes[id].hidden = false;
+    panelOptBtns[id]?.setAttribute('aria-expanded', 'true');
+    if (id === 'prefs') syncPrefsUi();
+    else if (id === 'events') void fetchServerEvents();
+    else if (id === 'diag') {
+      panelCopy.textContent = 'Copiar diagnóstico';
+      panelDiagText.textContent = diagnosticsText();
+    }
+  }
+  function updatePrefsHint() {
+    if (!panelPrefsHint || !panelPrefsFields) return;
+    const isRemux = panelPrefsFields.fmt.value === 'remux';
+    const t = panelPrefsFields.tier.value;
+    if (isRemux && (t === '3' || t === '123')) {
+      panelPrefsHint.textContent = t === '123'
+        ? 'Em séries (/show), o Sonarr não define Remux Tier 3; aplica Tiers 1–2.'
+        : 'Em séries (/show), o Sonarr não define Remux Tier 3; aplica apenas Remux.';
+      panelPrefsHint.hidden = false;
+    } else {
+      panelPrefsHint.hidden = true;
+    }
   }
   function syncPrefsUi() {
     if (!panelPrefsFields) return;
@@ -1142,11 +1336,7 @@
     panelPrefsFields.hdr.value = p.hdr || '';
     panelPrefsFields.tb.checked = p.tb;
     panelPrefsFields.moreTarget.value = String(p.moreTarget);
-  }
-  function togglePrefsBox() {
-    if (!panelPrefsBox) return;
-    panelPrefsBox.hidden = !panelPrefsBox.hidden;
-    if (!panelPrefsBox.hidden) syncPrefsUi();
+    updatePrefsHint();
   }
   function savePrefsFromUi() {
     if (!panelPrefsFields) return;
@@ -1186,7 +1376,11 @@
   }
   function renderAccountBar() {
     if (!panelAccount) return;
-    if (!accountInfo || !keyNow()) { panelAccount.hidden = true; return; }
+    if (!accountInfo || !keyNow()) {
+      panelAccount.hidden = true;
+      lastAccountSig = '';
+      return;
+    }
     const planMeta = PLAN_INFO[accountInfo.plan] || { name: `Plano ${accountInfo.plan}`, slots: 0 };
     const totalSlots = planMeta.slots + (Number(accountInfo.additional_concurrent_slots) || 0);
     const pills = [
@@ -1196,22 +1390,28 @@
     const exp = formatExpiry(accountInfo.premium_expires_at);
     if (exp) pills.push(exp);
     else if (accountInfo.is_subscribed === false && accountInfo.plan !== 0) pills.push({ text: 'Sem assinatura', tone: 'danger' });
+    const sig = pills.map(p => `${p.tone}:${p.text}`).join('|');
+    panelAccount.hidden = false;
+    if (sig === lastAccountSig) return;
+    lastAccountSig = sig;
     panelAccount.replaceChildren(...pills.map(p => {
       const s = document.createElement('span');
       s.className = `tbwd-pill tbwd-pill-${p.tone}`;
       s.textContent = p.text;
       return s;
     }));
-    panelAccount.hidden = false;
   }
   function buildItemMediaButton(hash, card) {
     const key = hash.toLowerCase();
-    let slot = null;
+    let slot = card.querySelector(':scope > .tbwd-mi-result');
     const ensureSlot = () => {
-      if (!slot) {
-        slot = document.createElement('div');
-        slot.className = 'tbwd-mi-result';
-        card.appendChild(slot);
+      if (!slot || !slot.isConnected) {
+        slot = card.querySelector(':scope > .tbwd-mi-result');
+        if (!slot) {
+          slot = document.createElement('div');
+          slot.className = 'tbwd-mi-result';
+          card.appendChild(slot);
+        }
       }
       return slot;
     };
@@ -1227,11 +1427,12 @@
       box.textContent = 'Consultando…';
       b.disabled = true;
       const res = await fetchDmmMediaInfo(key);
-      b.disabled = false;
-      if (openMediaHashes.has(key)) renderMediaInfoRows(box, res);
+      if (b.isConnected) b.disabled = false;
+      if (openMediaHashes.has(key) && box.isConnected) renderMediaInfoRows(box, res);
     });
     if (openMediaHashes.has(key) && mediaInfoCache.has(key)) {
       const box = ensureSlot();
+      box.hidden = false;
       renderMediaInfoRows(box, mediaInfoCache.get(key));
     }
     return btn;
@@ -1276,7 +1477,7 @@
         const fActs = document.createElement('span');
         fActs.className = 'tbwd-file-acts';
         fActs.append(
-          miniBtn('▶', b => void openInInfuse(item, b, f), 'primary'),
+          miniBtn('▶', b => void openInInfuse(item, b, f, card), 'primary'),
           miniBtn('Link', b => void copyDirectLink(item, b, f))
         );
         fRow.append(fName, fActs);
@@ -1296,7 +1497,7 @@
       }, 'primary'));
     } else if (videos.length === 1) {
       btns.append(
-        miniBtn('▶ Infuse', b => void openInInfuse(item, b, videos[0]), 'primary'),
+        miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'primary'),
         miniBtn('Link', b => void copyDirectLink(item, b, videos[0]))
       );
     }
@@ -1310,21 +1511,55 @@
     if (videos.length > 1 && openFilesKeys.has(fileKey)) renderFilesList();
     return card;
   }
-  function renderPanelSections() {
-    if (!panelSections) return;
+  function syncOrderedChildren(parent, desired) {
+    const keep = new Set(desired);
+    for (const child of [...parent.children]) {
+      if (!keep.has(child)) child.remove();
+    }
+    for (let i = 0; i < desired.length; i++) {
+      const node = desired[i];
+      if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+    }
+  }
+  function fillActiveButtons(entry) {
+    const item = entry.item;
+    const st = item.state.toLowerCase();
     const nodes = [];
-    const makeSection = (heading, count) => {
-      const sec = document.createElement('div');
-      sec.className = 'tbwd-sec';
-      const h = document.createElement('div');
-      h.className = 'tbwd-sec-title';
-      h.textContent = count !== undefined ? `${heading} (${count})` : heading;
-      sec.appendChild(h);
-      return sec;
-    };
-    if (liveActive.length) {
-      const sec = makeSection('Em andamento', liveActive.length);
-      for (const item of liveActive) {
+    if (item.kind === 'torrents') {
+      if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b)));
+      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b)));
+      if (IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash)) nodes.push(buildItemMediaButton(item.hash, entry.card));
+    } else if (item.kind === 'usenet') {
+      const isPaused = /paused|stopped/.test(st);
+      nodes.push(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', entry.item.id, isPaused ? 'resume' : 'pause', b)));
+    }
+    nodes.push(miniBtn('Excluir', b => void controlDownload(entry.item.kind, entry.item.id, 'delete', b), 'danger'));
+    entry.btnsEl.replaceChildren(...nodes);
+  }
+  function syncActiveSection() {
+    if (!liveActive.length) {
+      secActive.hidden = true;
+      if (activeCardMap.size) { activeCardMap.clear(); secActiveList.replaceChildren(); }
+      return;
+    }
+    secActive.hidden = false;
+    const title = `Em andamento (${liveActive.length})`;
+    if (secActiveTitle.textContent !== title) secActiveTitle.textContent = title;
+    const seen = new Set();
+    const desired = [];
+    for (const item of liveActive) {
+      const key = `${item.kind}:${item.id}`;
+      seen.add(key);
+      const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
+      const width = `${pct}%`;
+      const metaText = [`${pct}%`, formatSpeed(item.speed), formatEta(item.eta) ? `ETA ${formatEta(item.eta)}` : '', item.state]
+        .filter(Boolean).join(' • ');
+      const st = item.state.toLowerCase();
+      const btnSig = item.kind === 'torrents'
+        ? `t:${/paused|stalled|stopped/.test(st) ? 1 : 0}:${IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash) ? item.hash.toLowerCase() : ''}`
+        : item.kind === 'usenet' ? `u:${/paused|stopped/.test(st) ? 1 : 0}` : 'w';
+      let entry = activeCardMap.get(key);
+      if (!entry) {
         const card = document.createElement('div');
         card.className = 'tbwd-item';
         const top = document.createElement('div');
@@ -1332,80 +1567,125 @@
         const badge = document.createElement('span');
         badge.className = 'tbwd-badge';
         badge.textContent = KIND_BADGE[item.kind] || item.kind;
-        const name = document.createElement('span');
-        name.className = 'tbwd-item-name';
-        name.textContent = item.name;
-        top.append(badge, name);
-        const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
+        const nameEl = document.createElement('span');
+        nameEl.className = 'tbwd-item-name';
+        nameEl.textContent = item.name;
+        top.append(badge, nameEl);
         const bar = document.createElement('div');
         bar.className = 'tbwd-bar';
-        const fill = document.createElement('div');
-        fill.className = 'tbwd-bar-fill';
-        fill.style.width = `${pct}%`;
-        bar.appendChild(fill);
-        const meta = document.createElement('div');
-        meta.className = 'tbwd-item-meta';
-        meta.textContent = [`${pct}%`, formatSpeed(item.speed), formatEta(item.eta) ? `ETA ${formatEta(item.eta)}` : '', item.state]
-          .filter(Boolean).join(' • ');
-        const btns = document.createElement('div');
-        btns.className = 'tbwd-item-btns';
-        const st = item.state.toLowerCase();
-        if (item.kind === 'torrents') {
-          if (/paused|stalled|stopped/.test(st)) btns.appendChild(miniBtn('Retomar', b => void controlDownload('torrents', item.id, 'resume', b)));
-          btns.appendChild(miniBtn('Reanunciar', b => void controlDownload('torrents', item.id, 'reannounce', b)));
-          if (IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash)) btns.appendChild(buildItemMediaButton(item.hash, card));
-        } else if (item.kind === 'usenet') {
-          const isPaused = /paused|stopped/.test(st);
-          btns.appendChild(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', item.id, isPaused ? 'resume' : 'pause', b)));
+        const fillEl = document.createElement('div');
+        fillEl.className = 'tbwd-bar-fill';
+        fillEl.style.width = width;
+        bar.appendChild(fillEl);
+        const metaEl = document.createElement('div');
+        metaEl.className = 'tbwd-item-meta';
+        metaEl.textContent = metaText;
+        const btnsEl = document.createElement('div');
+        btnsEl.className = 'tbwd-item-btns';
+        card.append(top, bar, metaEl, btnsEl);
+        entry = { card, nameEl, fillEl, metaEl, btnsEl, btnSig, item };
+        fillActiveButtons(entry);
+        activeCardMap.set(key, entry);
+      } else {
+        entry.item = item;
+        if (entry.nameEl.textContent !== item.name) entry.nameEl.textContent = item.name;
+        if (entry.fillEl.style.width !== width) entry.fillEl.style.width = width;
+        if (entry.metaEl.textContent !== metaText) entry.metaEl.textContent = metaText;
+        if (entry.btnSig !== btnSig) {
+          entry.btnSig = btnSig;
+          fillActiveButtons(entry);
         }
-        btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger'));
-        card.append(top, bar, meta, btns);
-        sec.appendChild(card);
       }
-      nodes.push(sec);
+      desired.push(entry.card);
     }
-    if (queuedItems.length) {
-      const sec = makeSection('Na fila', queuedItems.length);
-      for (const q of queuedItems.slice(0, 6)) {
-        const card = document.createElement('div');
-        card.className = 'tbwd-item';
-        const top = document.createElement('div');
-        top.className = 'tbwd-item-top';
-        const badge = document.createElement('span');
-        badge.className = 'tbwd-badge';
-        badge.textContent = KIND_BADGE[KIND_FROM_TYPE[q.type]] || String(q.type || 'Q').toUpperCase();
-        const name = document.createElement('span');
-        name.className = 'tbwd-item-name';
-        name.textContent = String(q.name_override || q.name || `#${q.id}`);
-        top.append(badge, name);
-        const btns = document.createElement('div');
-        btns.className = 'tbwd-item-btns';
-        btns.append(
-          miniBtn('Iniciar', b => void controlDownload('queued', q.id, 'start', b), 'primary'),
-          miniBtn('Remover', b => void controlDownload('queued', q.id, 'delete', b), 'danger')
-        );
-        card.append(top, btns);
-        sec.appendChild(card);
+    for (const key of activeCardMap.keys()) if (!seen.has(key)) activeCardMap.delete(key);
+    syncOrderedChildren(secActiveList, desired);
+  }
+  function syncQueuedSection() {
+    if (!queuedItems.length) {
+      secQueued.hidden = true;
+      if (lastQueuedSig) { lastQueuedSig = ''; secQueuedList.replaceChildren(); }
+      return;
+    }
+    secQueued.hidden = false;
+    const slice = queuedItems.slice(0, 6);
+    const sig = `${queuedItems.length}|${slice.map(q => `${q.id}:${q.type}:${q.name_override || q.name || ''}`).join(',')}`;
+    if (sig === lastQueuedSig) return;
+    lastQueuedSig = sig;
+    secQueuedTitle.textContent = `Na fila (${queuedItems.length})`;
+    secQueuedList.replaceChildren(...slice.map(q => {
+      const card = document.createElement('div');
+      card.className = 'tbwd-item';
+      const top = document.createElement('div');
+      top.className = 'tbwd-item-top';
+      const badge = document.createElement('span');
+      badge.className = 'tbwd-badge';
+      badge.textContent = KIND_BADGE[KIND_FROM_TYPE[q.type]] || String(q.type || 'Q').toUpperCase();
+      const name = document.createElement('span');
+      name.className = 'tbwd-item-name';
+      name.textContent = String(q.name_override || q.name || `#${q.id}`);
+      top.append(badge, name);
+      const btns = document.createElement('div');
+      btns.className = 'tbwd-item-btns';
+      btns.append(
+        miniBtn('Iniciar', b => void controlDownload('queued', q.id, 'start', b), 'primary'),
+        miniBtn('Remover', b => void controlDownload('queued', q.id, 'delete', b), 'danger')
+      );
+      card.append(top, btns);
+      return card;
+    }));
+  }
+  function syncReadySection() {
+    if (!liveReady.length) {
+      secReady.hidden = true;
+      if (readyCardMap.size) { readyCardMap.clear(); secReadyList.replaceChildren(); }
+      return;
+    }
+    secReady.hidden = false;
+    const seen = new Set();
+    const desired = [];
+    for (const item of liveReady) {
+      const key = `${item.kind}:${item.id}`;
+      seen.add(key);
+      const exp = formatExpiry(item.expires_at);
+      const videos = videoFilesOf(item.files);
+      const sig = `${item.name}|${item.size}|${item.airlocked ? 1 : 0}|${exp && exp.tone !== 'ok' ? exp.text : ''}|${videos.map(f => `${f.id}:${f.size}`).join(',')}`;
+      let entry = readyCardMap.get(key);
+      if (!entry || entry.sig !== sig) {
+        entry = { card: renderReadyCard(item, false), sig };
+        readyCardMap.set(key, entry);
       }
-      nodes.push(sec);
+      desired.push(entry.card);
     }
-    if (liveReady.length) {
-      const sec = makeSection('Prontos recentes');
-      for (const item of liveReady) sec.appendChild(renderReadyCard(item, false));
-      nodes.push(sec);
-    }
-    panelSections.replaceChildren(...nodes);
+    for (const key of readyCardMap.keys()) if (!seen.has(key)) readyCardMap.delete(key);
+    syncOrderedChildren(secReadyList, desired);
+  }
+  function renderPanelSections() {
+    if (!panelSections) return;
+    syncActiveSection();
+    syncQueuedSection();
+    syncReadySection();
+    secEmpty.hidden = !keyNow() || liveActive.length > 0 || queuedItems.length > 0 || liveReady.length > 0;
   }
   function renderPanel() {
     if (!panelOpen()) return;
     const hasKey = !!keyNow();
+    const badgeCount = liveActive.length + queuedItems.length;
+    const dlTabText = badgeCount > 0 ? `Downloads (${badgeCount})` : 'Downloads';
+    if (panelTabBtns.downloads.textContent !== dlTabText) panelTabBtns.downloads.textContent = dlTabText;
     renderAccountBar();
-    panelDetail.textContent = detail;
-    if (panelSearchBox) panelSearchBox.hidden = !hasKey;
-    if (panelEventsBtn) panelEventsBtn.hidden = !hasKey;
+    if (panelDetail.textContent !== detail) panelDetail.textContent = detail;
+    const primaryLabel = hasKey ? 'Verificar e atualizar' : 'Configurar API key';
+    if (panelPrimaryBtn.textContent !== primaryLabel) panelPrimaryBtn.textContent = primaryLabel;
+    const pauseLabel = paused() ? 'Retomar' : 'Pausar';
+    if (panelPause.textContent !== pauseLabel) panelPause.textContent = pauseLabel;
+    panelPause.hidden = !hasKey;
+    panelSearchBox.hidden = !hasKey;
+    panelSearchNoKey.hidden = hasKey;
+    panelEventsBtn.hidden = !hasKey;
+    if (!hasKey && openOptBox === 'events') closeOptionBoxes();
     renderPanelSections();
-    panelPause.textContent = paused() ? 'Retomar acompanhamento' : 'Pausar acompanhamento';
-    if (!panelDiag.hidden) panelDiagText.textContent = diagnosticsText();
+    if (openOptBox === 'diag') panelDiagText.textContent = diagnosticsText();
   }
   function openPanel() {
     if (!panel) return;
@@ -1418,24 +1698,29 @@
       void fetchQueued();
     }
   }
+  function clearPanelCards() {
+    activeCardMap.clear();
+    readyCardMap.clear();
+    lastAccountSig = '';
+    lastQueuedSig = '';
+    secActiveList?.replaceChildren();
+    secQueuedList?.replaceChildren();
+    secReadyList?.replaceChildren();
+  }
   function closePanel() {
     if (!panel) return;
     panel.hidden = true;
-    panelDiag.hidden = true;
     openMediaHashes.clear();
     openFilesKeys.clear();
-    if (panelEventsBox) panelEventsBox.hidden = true;
-    if (panelMediaBox) panelMediaBox.hidden = true;
-    if (panelPrefsBox) panelPrefsBox.hidden = true;
+    clearPanelCards();
+    closeOptionBoxes();
+    activeTab = 'downloads';
+    for (const [id, b] of Object.entries(panelTabBtns || {})) b.setAttribute('aria-selected', id === activeTab ? 'true' : 'false');
+    for (const [id, p] of Object.entries(panelTabPanels || {})) p.hidden = id !== activeTab;
     button?.setAttribute('aria-expanded', 'false');
   }
   function togglePanel() {
     if (panelOpen()) closePanel(); else openPanel();
-  }
-  function toggleDiagnostics() {
-    panelDiag.hidden = !panelDiag.hidden;
-    panelCopy.textContent = 'Copiar diagnóstico';
-    renderPanel();
   }
   async function copyDiagnostics() {
     const text = diagnosticsText();
@@ -1467,7 +1752,7 @@
   const prefsNow = () => sanitizePrefs(read(PREFS, null));
   function applyPrefsToPage(p) {
     if (!IS_DMM) return;
-    sharedFilterState = { fmt: p.fmt, tier: p.tier, hdr: p.hdr };
+    sharedFilterState = { fmt: p.fmt, tier: effectiveTier(p.fmt, p.tier), hdr: p.hdr };
     sharedTb = p.tb;
     if (fMode === 'torrents') {
       const rest = queryTerms().filter(term => !OUR_TOKENS.has(term) && term !== 'is:tb');
@@ -1531,6 +1816,8 @@
     lastReady = {}; lastCounts = {};
     liveActive = []; liveReady = []; liveActiveSlots = 0;
     accountInfo = null; accountFetchedAt = 0; queuedItems = []; serverEvents = []; unifiedFallback = false;
+    directLinkCache.clear();
+    clearPanelCards();
     clearTimeout(successTimer);
     for (const kind of KINDS) {
       listRetry[kind] = 0; listFailures[kind] = 0;
@@ -1611,7 +1898,8 @@
   function showDiagnostics() {
     // Diagnóstico sem chave ou nomes de arquivos.
     openPanel();
-    if (panelDiag?.hidden) toggleDiagnostics();
+    setActiveTab('options');
+    if (openOptBox !== 'diag') toggleOptionBox('diag');
   }
   function recordResponse(url, res) {
     const operation = url === DAV ? 'WebDAV'
@@ -1702,10 +1990,29 @@
       #tbwd-panel .tbwd-close:active { transform:scale(.98); }
       #tbwd-panel .tbwd-close:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       @media(hover:hover) { #tbwd-panel .tbwd-close:hover { color:#e5e7eb; background:#1f2937; } }
-      #tbwd-panel .tbwd-body { padding:12px; overflow-y:auto; }
-      #tbwd-panel .tbwd-detail {
-        margin:0 0 10px; font-size:12px; color:#9ca3af; white-space:pre-wrap; overflow-wrap:anywhere;
+      #tbwd-panel .tbwd-body { padding:10px 12px 12px; overflow-y:auto; }
+      #tbwd-panel .tbwd-tabs {
+        display:grid; grid-template-columns:repeat(3, 1fr); gap:4px;
+        padding:6px 10px; border-bottom:1px solid #374151; background:#0f172a;
       }
+      #tbwd-panel .tbwd-tab {
+        box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0; padding:6px 4px;
+        border:1px solid transparent; border-radius:6px; background:transparent; color:#9ca3af;
+        font:600 12px/1.2 ui-sans-serif,system-ui,sans-serif; text-align:center; cursor:pointer;
+        white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+        touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+        transition:background-color 120ms, color 120ms, border-color 120ms;
+      }
+      #tbwd-panel .tbwd-tab[aria-selected="true"] {
+        border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .45); color:#67e8f9;
+      }
+      #tbwd-panel .tbwd-tab:focus-visible { outline:2px solid #22d3ee; outline-offset:1px; }
+      @media(hover:hover) { #tbwd-panel .tbwd-tab:not([aria-selected="true"]):hover { background:#1f2937; color:#e5e7eb; } }
+      #tbwd-panel .tbwd-tabpanel[hidden] { display:none; }
+      #tbwd-panel .tbwd-detail {
+        margin:0 0 8px; font-size:12px; color:#9ca3af; white-space:pre-wrap; overflow-wrap:anywhere;
+      }
+      #tbwd-panel .tbwd-quick-bar { display:grid; grid-template-columns:1fr auto; gap:6px; margin:0 0 10px; }
       #tbwd-panel .tbwd-actions { display:grid; gap:6px; }
       #tbwd-panel .tbwd-action {
         box-sizing:border-box; appearance:none; -webkit-appearance:none; width:100%;
@@ -1746,6 +2053,8 @@
       #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .45); background:rgb(113 63 18 / .35); color:#fde047; }
       #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .35); color:#fca5a5; }
       #tbwd-panel .tbwd-sec { margin:0 0 10px; display:grid; gap:6px; }
+      #tbwd-panel .tbwd-sec[hidden] { display:none; }
+      #tbwd-panel .tbwd-sec-list { display:grid; gap:6px; }
       #tbwd-panel .tbwd-sec-title { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
       #tbwd-panel .tbwd-item {
         padding:7px 8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:5px;
@@ -1772,6 +2081,7 @@
       #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .5); background:rgb(22 78 99 / .5); color:#67e8f9; }
       #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .4); background:rgb(127 29 29 / .3); color:#fca5a5; }
       #tbwd-panel .tbwd-mi-box { margin:10px 0 0; padding:8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:6px; }
+      #tbwd-panel .tbwd-opt-panel { margin-top:0; }
       #tbwd-panel .tbwd-mi-box[hidden] { display:none; }
       #tbwd-panel .tbwd-mi-form { display:flex; gap:5px; }
       #tbwd-panel .tbwd-mi-input {
@@ -1783,10 +2093,17 @@
       #tbwd-panel .tbwd-mi-row { overflow-wrap:anywhere; }
       #tbwd-panel .tbwd-mi-pt { color:#86efac; }
       #tbwd-panel .tbwd-mi-msg { color:#9ca3af; }
+      #tbwd-panel .tbwd-mi-msg[hidden] { display:none; }
+      #tbwd-panel .tbwd-infuse-bar { display:flex; align-items:center; gap:5px; padding-top:4px; border-top:1px solid #1f2937; }
+      #tbwd-panel .tbwd-infuse-link {
+        flex:1 1 auto; text-decoration:none; text-align:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      }
       #tbwd-panel .tbwd-search-box { margin:0 0 10px; display:grid; gap:6px; }
       #tbwd-panel .tbwd-search-box[hidden],
       #tbwd-panel .tbwd-action[hidden],
-      #tbwd-panel .tbwd-files[hidden] { display:none; }
+      #tbwd-panel .tbwd-files[hidden],
+      #tbwd-panel .tbwd-pref-hint[hidden] { display:none; }
+      #tbwd-panel .tbwd-pref-hint { font-size:11px; color:#fde047; line-height:1.3; }
       #tbwd-panel .tbwd-search-out:empty { display:none; }
       #tbwd-panel .tbwd-search-out { display:grid; gap:6px; }
       #tbwd-panel .tbwd-files { display:grid; gap:4px; padding-top:5px; border-top:1px solid #1f2937; }
@@ -2566,17 +2883,6 @@
   let toastHost = null;
   let toastObserver = null;
   let filtersInitialized = false;
-  // Estado compartilhado dos filtros de qualidade entre as abas Torrents e Usenet.
-  const initPrefs = prefsNow();
-  let sharedFilterState = { fmt: initPrefs.fmt, tier: initPrefs.tier, hdr: initPrefs.hdr };
-  let activeMediaKey = '';
-  let sharedTb = initPrefs.tb;
-  let tbSyncedInput = null;
-  let syncingQuery = false;
-  let usenetMatchKey = '';
-  let usenetMatchers = [];
-  const mediaKey = () => window.location.pathname.replace(/\/usenet\/?$/, '').toLowerCase();
-
   const isShowRoute = () => /^\/show\//.test(window.location.pathname);
   function tierNames(fmt, tier, show) {
     const names = new Set();
@@ -2589,14 +2895,33 @@
     if (!size) return false;
     return tier.length === 1 || size > tierNames(fmt, tier.slice(0, -1), show).size;
   }
+  function effectiveTier(fmt, tier, show = isShowRoute()) {
+    if (!fmt || !tier) return null;
+    if (tierAvailable(fmt, tier, show)) return tier;
+    // Em séries (/show), Sonarr não define Remux Tier 3: degrada Tiers 1–3 para Tiers 1–2 e evita Tier 3 vazio.
+    const trimmed = [...String(tier)].filter(n => TRASH[fmt].tiers[show ? 'show' : 'movie'][n]?.length).join('');
+    return trimmed && tierAvailable(fmt, trimmed, show) ? trimmed : null;
+  }
+  // Estado compartilhado dos filtros de qualidade entre as abas Torrents e Usenet.
+  const initPrefs = prefsNow();
+  let sharedFilterState = { fmt: initPrefs.fmt, tier: effectiveTier(initPrefs.fmt, initPrefs.tier), hdr: initPrefs.hdr };
+  let activeMediaKey = '';
+  let sharedTb = initPrefs.tb;
+  let tbSyncedInput = null;
+  let syncingQuery = false;
+  let usenetMatchKey = '';
+  let usenetMatchers = [];
+  const mediaKey = () => window.location.pathname.replace(/\/usenet\/?$/, '').toLowerCase();
+
   function tierToken(fmt, tier, show) {
     // O lookup de grupo exige hífen antes do nome, com espaços opcionais ("- HONE)"): evita falsos positivos com
     // palavras do título (Deep, Don, Vision...). "[-]" no início também impede que o
     // quickSearch trate o termo como exclusão.
     const cacheKey = `${fmt}:${tier}:${show ? 1 : 0}`;
     let token = tierTokenCache.get(cacheKey);
-    if (token) return token;
-    token = `[-]\\s*(?:${[...tierNames(fmt, tier, show)].join('|')})\\b`;
+    if (token !== undefined) return token;
+    const names = [...tierNames(fmt, tier, show)];
+    token = names.length ? `[-]\\s*(?:${names.join('|')})\\b` : '';
     tierTokenCache.set(cacheKey, token);
     return token;
   }
@@ -2604,7 +2929,10 @@
     const all = new Set([DV_TOKEN, HDR10P_TOKEN]);
     for (const fmt of FILTER_FORMATS) {
       all.add(TRASH[fmt].token);
-      for (const tier of TIER_ORDER) { all.add(tierToken(fmt, tier, false)); all.add(tierToken(fmt, tier, true)); }
+      for (const tier of TIER_ORDER) {
+        if (tierAvailable(fmt, tier, false)) all.add(tierToken(fmt, tier, false));
+        if (tierAvailable(fmt, tier, true)) all.add(tierToken(fmt, tier, true));
+      }
     }
     return all;
   })();
@@ -2614,7 +2942,7 @@
     for (const f of FILTER_FORMATS) {
       if (!terms.includes(TRASH[f].token)) continue;
       fmt = f;
-      tier = TIER_ORDER.find(t => terms.includes(tierToken(f, t, show))) || null;
+      tier = TIER_ORDER.find(t => tierAvailable(f, t, show) && terms.includes(tierToken(f, t, show))) || null;
       break;
     }
     const hdr = terms.includes(DV_TOKEN) ? 'dv' : terms.includes(HDR10P_TOKEN) ? 'hdr10p' : null;
@@ -2624,7 +2952,11 @@
     const terms = [];
     if (state.fmt) {
       terms.push(TRASH[state.fmt].token);
-      if (state.tier) terms.push(tierToken(state.fmt, state.tier, isShowRoute()));
+      const t = effectiveTier(state.fmt, state.tier);
+      if (t) {
+        const tok = tierToken(state.fmt, t, isShowRoute());
+        if (tok) terms.push(tok);
+      }
     }
     if (state.hdr === 'dv') terms.push(DV_TOKEN);
     else if (state.hdr === 'hdr10p') terms.push(HDR10P_TOKEN);
@@ -2978,9 +3310,13 @@
     if (currentMedia && currentMedia !== activeMediaKey) {
       activeMediaKey = currentMedia;
       const p = prefsNow();
-      sharedFilterState = { fmt: p.fmt, tier: p.tier, hdr: p.hdr };
+      sharedFilterState = { fmt: p.fmt, tier: effectiveTier(p.fmt, p.tier), hdr: p.hdr };
       sharedTb = p.tb;
       tbSyncedInput = null;
+    }
+    const normTier = effectiveTier(sharedFilterState.fmt, sharedFilterState.tier);
+    if (normTier !== sharedFilterState.tier) {
+      sharedFilterState = { ...sharedFilterState, tier: normTier };
     }
     if (mode === 'torrents' && queryInput()) {
       // Sincroniza o #query recém-montado com o sharedFilterState mantido entre as abas.
