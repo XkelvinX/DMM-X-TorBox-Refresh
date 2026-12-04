@@ -1,6 +1,6 @@
 # DMM X TorBox Auto Refresh
 
-A lightweight, privacy-focused userscript for **Debrid Media Manager (DMM)** and **TorBox** that adds native **TRaSH Guides** (`WEB-DL ▾`, `Remux ▾`), **Dolby Vision**, and **HDR10+** filter chips synchronized across DMM's **Torrents** and **Usenet** tabs, monitors active Torrent & Usenet downloads, and automatically refreshes your TorBox WebDAV server as soon as new media files become available for **Infuse**, **VidHub**, or any WebDAV player.
+A lightweight, privacy-focused userscript for **Debrid Media Manager (DMM)** and **TorBox** that adds native **TRaSH Guides** (`WEB-DL ▾`, `Remux ▾`), **Dolby Vision**, and **HDR10+** filter chips synchronized across DMM's **Torrents** and **Usenet** tabs, monitors Torrents, Usenet & WebDL downloads with live controls, queue management, 1-tap **Infuse** playback and on-demand DMM **MediaInfo**, and automatically refreshes your TorBox WebDAV server as soon as new media files become available for **Infuse**, **VidHub**, or any WebDAV player.
 
 Built specifically for **iOS Safari (wBlock)** and desktop userscript managers (**Tampermonkey**, **Violentmonkey**).
 
@@ -20,8 +20,10 @@ Built specifically for **iOS Safari (wBlock)** and desktop userscript managers (
   Automatically clicks **`Show More Results`** when opening a title's Torrents tab until more than 3,000 unique torrents are found (or until all available pages finish loading), skipping intermediate cache-check waits within the 100/page bound while respecting DMM's 2.1s rate-limit window, pausing in hidden tabs, stopping on error banners, and keeping at most one DMM notification visible at a time without stacking.
 - **Zero-Touch API Key Sync from DMM**:
   If you have already connected your TorBox account in Debrid Media Manager (`localStorage['tb:apiKey']`), the userscript automatically imports your API key on first load, tracks account switches, and shares the key across `debridmediamanager.com` and `torbox.app`.
-- **Automatic WebDAV Refresh for Infuse**:
-  Tracks both **Torrents** (`/v1/api/torrents/mylist`) and **Usenet** (`/v1/api/usenet/mylist`), accelerating polling to every 3 seconds whenever you send a Torrent or Usenet release from DMM to TorBox. As soon as a new file finishes processing (`download_finished` + `download_present`), the script triggers `https://webdav.torbox.app/refresh` so your WebDAV directory updates immediately.
+- **Automatic WebDAV Refresh for Infuse (Unified Polling + WebDL)**:
+  Polls TorBox's unified `/v1/api/downloads/mylist` endpoint (covering **Torrents**, **Usenet**, and **WebDL** in a single request per cycle), accelerating polling to every 3 seconds whenever you send a release from DMM to TorBox. As soon as a new file finishes processing, the script triggers `https://webdav.torbox.app/refresh` so your WebDAV directory updates immediately.
+- **Live Download Monitor, Queue Controls, Account Slots, 1-Tap Infuse & DMM MediaInfo**:
+  Opening the floating control panel shows your TorBox plan, active slot usage, and expiration (`/v1/api/user/me`), active downloads with live progress/speed/ETA and quick controls (pause/resume/reannounce/delete), queued downloads with 1-tap start/remove, recent ready items with **1-tap Infuse playback** (`/v1/api/*/requestdl` → `infuse://`), and **on-demand DMM MediaInfo** (`/api/torrents/mediainfo`) to inspect real Dolby Vision profiles, HDR10+, Atmos, and PT/PT-BR audio & subtitle tracks.
 - **Cross-Tab Coordination & Battery-Friendly Lifecycle**:
   Uses cooperative cross-tab leases so multiple open DMM/TorBox tabs never duplicate API requests or WebDAV refreshes. Runs only while the tab is visible (with a 60-second grace window to finish an already-started cycle when switching apps on iOS).
 - **Native DMM Dark UI**:

@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.88
+// @version      0.90
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
-// @description  Sincroniza a API key do TorBox no DMM, adiciona filtros TRaSH Guides, Dolby Vision e HDR10+, acompanha torrents e Usenet e atualiza o WebDAV quando ficam disponíveis.
+// @description  Sincroniza a API key do TorBox no DMM, adiciona filtros TRaSH Guides, Dolby Vision e HDR10+, acompanha torrents, Usenet e WebDL, controla downloads/fila, abre no Infuse, consulta MediaInfo do DMM e atualiza o WebDAV.
 // @match        https://torbox.app/*
 // @match        https://www.torbox.app/*
 // @match        https://debridmediamanager.com/*
@@ -19,6 +19,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
+// @grant        GM_setClipboard
 // @connect      api.torbox.app
 // @connect      webdav.torbox.app
 // ==/UserScript==
@@ -35,6 +36,20 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.90:
+ *   - Migra a sondagem para o endpoint unificado /v1/api/downloads/mylist?files=true (1 requisição
+ *     por ciclo em vez de 2 e cobertura automática de WebDL além de torrents e Usenet, com fallback
+ *     por tipo se o endpoint retornar 404/410 e migração sem perda do estado salvo).
+ *   - Painel flutuante ampliado: resumo da conta/slots (/v1/api/user/me sob demanda), monitor de
+ *     downloads ativos (%, velocidade, ETA e ações pausar/retomar/reanunciar/excluir), fila
+ *     (/v1/api/queued/getqueued + iniciar/remover) e prontos recentes com abertura direta em 1 toque
+ *     no Infuse (/v1/api/{torrents,usenet,webdl}/requestdl + infuse://).
+ *   - Consulta MediaInfo real do DMM (/api/torrents/mediainfo sob demanda) tanto em 1 toque nos
+ *     torrents do painel quanto colando magnet/hash de qualquer card do DMM (perfil DV, HDR10+,
+ *     Atmos e destaque para faixas PT/PT-BR).
+ *   - Evita varredura de botões durante o cooldown já agendado em autoClickShowMore() e usa
+ *     GM_setClipboard como caminho rápido ao copiar diagnósticos.
  *
  * 0.88:
  *   - Reduz o limite automático de "Show More Results" de 3500 para 3000 torrents únicos encontrados.
@@ -134,21 +149,21 @@
  *   - Renomeado para DMM X TorBox Auto Refresh, sincronização automática da API key do DMM
  *     (localStorage['tb:apiKey'], incluindo troca de conta) e feedback visual no botão NZB.
  *
- * Revalidado em 25/11/2026:
- *   - DMM v4.0.1 (commit e32b96b; react-hot-toast 2.6.1 [data-rht-toaster];
- *     AvailabilityTokens/SearchControls/FloatingLibraryIndicator/UsenetResults/torbox).
+ * Revalidado em 04/12/2026:
+ *   - DMM v4.0.1 (commit b083fe4; react-hot-toast 2.6.1 [data-rht-toaster];
+ *     AvailabilityTokens/SearchControls/FloatingLibraryIndicator/UsenetResults/torbox/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
- *   - wBlock 3.2.3 (main e98c14a; UserScript.swift e userscript-injector.js).
+ *   - wBlock 3.2.3 (main d8b81ef; UserScript.swift e extension-src/userscript-injector.js).
  * Endpoints preservados; círculo independente no celular e acima do nativo visível.
- * HTTP 429 da API pausa torrents e Usenet entre abas do userscript.
+ * HTTP 429 da API pausa torrents, Usenet e WebDL entre abas do userscript.
  * Contador: arquivos conhecidos; + indica arquivos ainda não enumerados.
  */
 (() => {
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.88';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.90';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -158,7 +173,17 @@
   const PAUSE = 'tb_webdav_v2_paused';
   // Repositório público: nenhuma chave no código. A chave salva pelas versões
   // anteriores continua no armazenamento do wBlock e segue sendo usada.
-  const KINDS = ['torrents', 'usenet'];
+  const KINDS = ['torrents', 'usenet', 'webdl'];
+  const KIND_FROM_TYPE = Object.freeze({ torrent: 'torrents', torrents: 'torrents', usenet: 'usenet', webdl: 'webdl' });
+  const KIND_BADGE = Object.freeze({ torrents: 'TB', usenet: 'NZB', webdl: 'WEB' });
+  const PLAN_INFO = Object.freeze({
+    0: { name: 'Free', slots: 1 },
+    1: { name: 'Essential', slots: 3 },
+    3: { name: 'Standard', slots: 5 },
+    2: { name: 'Pro', slots: 10 }
+  });
+  const ACCOUNT_TTL = 300000;
+  const VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|mov|avi|ts|m2ts|webm|mpg|mpeg)$/i;
   const POLL = 15000;
   const ACTIVE_POLL = 3000;
   const ACTIVE_WINDOW = 60000;
@@ -202,14 +227,16 @@
   });
 
   // ------------------------------------------------------- Estado em memória
-  const identityCache = { torrents: new Map(), usenet: new Map() };
-  const activityCache = { torrents: new Map(), usenet: new Map() };
-  const cacheBytes = { torrents: 0, usenet: 0 };
-  const listRetry = { torrents: 0, usenet: 0 };
-  const listFailures = { torrents: 0, usenet: 0 };
+  const identityCache = { torrents: new Map(), usenet: new Map(), webdl: new Map() };
+  const activityCache = { torrents: new Map(), usenet: new Map(), webdl: new Map() };
+  const cacheBytes = { torrents: 0, usenet: 0, webdl: 0 };
+  const listRetry = { torrents: 0, usenet: 0, webdl: 0 };
+  const listFailures = { torrents: 0, usenet: 0, webdl: 0 };
   const emptyPending = () => ({ files: 0, downloads: 0, unknown: 0, active: 0 });
-  const pendingByKind = { torrents: emptyPending(), usenet: emptyPending() };
+  const pendingByKind = { torrents: emptyPending(), usenet: emptyPending(), webdl: emptyPending() };
   const diagnostics = [];
+  const mediaInfoCache = new Map();
+  const openMediaHashes = new Set();
   let pollTicket = null;
   let pollInvalidated = false;
   let pollHeartbeat = null;
@@ -232,7 +259,17 @@
   let revision = 0;
   let button;
   let labelNode;
-  let panel, panelDetail, panelPause, panelDiag, panelDiagText, panelCopy;
+  let panel, panelAccount, panelDetail, panelSections, panelMediaBox, panelMediaInput, panelMediaOut;
+  let panelPause, panelDiag, panelDiagText, panelCopy;
+  let liveActive = [];
+  let liveReady = [];
+  let liveActiveSlots = 0;
+  let accountInfo = null;
+  let accountFetchedAt = 0;
+  let accountLoading = false;
+  let queuedItems = [];
+  let queuedLoading = false;
+  let unifiedFallback = false;
   let successUntil = 0;
   let successTimer = null;
   let actionBoostUntil = 0;
@@ -423,6 +460,289 @@
 
   // ------------------------------------------------------------------ Painel
   const panelOpen = () => !!panel && !panel.hidden;
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = n, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  }
+  function formatSpeed(bps) {
+    const s = formatBytes(bps);
+    return s ? `${s}/s` : '';
+  }
+  function formatEta(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0 || n > 86400 * 30) return '';
+    const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), s = Math.floor(n % 60);
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  function formatExpiry(iso) {
+    if (!iso) return null;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return null;
+    const diff = ms - Date.now();
+    if (diff <= 0) return { text: 'Expirado', tone: 'danger' };
+    const hours = diff / 3600000;
+    if (hours < 48) return { text: `Expira em ${Math.max(1, Math.round(hours))}h`, tone: 'warn' };
+    const days = Math.ceil(hours / 24);
+    if (days <= 7) return { text: `Expira em ${days}d`, tone: 'warn' };
+    const d = new Date(ms);
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    return { text: `Até ${dd}/${mm}/${d.getFullYear()}`, tone: 'ok' };
+  }
+  function pickVideoFile(files) {
+    if (!Array.isArray(files) || !files.length) return null;
+    const videos = files.filter(f => VIDEO_EXT_RE.test(f.name));
+    const nonSample = videos.filter(f => !/\bsample\b/i.test(f.name));
+    const pool = nonSample.length ? nonSample : videos.length ? videos : files;
+    return pool.reduce((best, cur) => ((Number(cur.size) || 0) > (Number(best.size) || 0) ? cur : best), pool[0]);
+  }
+  function extractHash(raw) {
+    const text = String(raw || '').trim();
+    const m = text.match(/btih:([a-f0-9]{40})/i) || text.match(/\b([a-f0-9]{40})\b/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+  function formatChannels(ch, layout) {
+    if (ch === 8) return '7.1';
+    if (ch === 6) return '5.1';
+    if (ch === 2) return '2.0';
+    if (ch === 1) return '1.0';
+    if (ch > 0) return `${ch}.0`;
+    const l = String(layout || '').toLowerCase();
+    if (l.includes('7.1')) return '7.1';
+    if (l.includes('5.1')) return '5.1';
+    if (l.includes('stereo') || l.includes('2.0')) return '2.0';
+    if (l.includes('mono') || l.includes('1.0')) return '1.0';
+    return '';
+  }
+  function isPtLang(lang, title) {
+    return /^(?:por|pt|pt[-_]?br|pob)$/i.test(String(lang || '').trim()) ||
+      /\b(?:portugu[eê]s|brazil|pt[-_ ]?br)\b/i.test(String(title || ''));
+  }
+  function parseMediaInfo(payload) {
+    const selected = payload?.SelectedFiles;
+    if (!selected || typeof selected !== 'object') return null;
+    let mi = null;
+    for (const entry of Object.values(selected)) {
+      if (Array.isArray(entry?.MediaInfo?.streams) && entry.MediaInfo.streams.length) {
+        mi = entry.MediaInfo;
+        break;
+      }
+    }
+    if (!mi) return null;
+    const streams = mi.streams;
+    const video = streams.find(s => s.codec_type === 'video');
+    const audios = streams.filter(s => s.codec_type === 'audio');
+    const subs = streams.filter(s => s.codec_type === 'subtitle');
+    const rows = [];
+    if (video) {
+      const parts = [];
+      if (video.codec_name) parts.push(String(video.codec_name).toUpperCase());
+      if (video.width && video.height) parts.push(`${video.width}x${video.height}`);
+      const side = Array.isArray(video.side_data_list) ? video.side_data_list : [];
+      const dv = side.find(sd => Number(sd?.dv_profile) > 0);
+      if (dv) parts.push(`DV P${dv.dv_profile}`);
+      const hasHdr10p = side.some(sd => /hdr10\+|2094|dynamic hdr/i.test(JSON.stringify(sd)));
+      if (hasHdr10p) parts.push('HDR10+');
+      else if (String(video.color_transfer || '').toLowerCase() === 'smpte2084') parts.push('HDR10');
+      if (parts.length) rows.push({ label: 'Vídeo', value: parts.join(' • '), highlight: false });
+    }
+    if (audios.length) {
+      const mapped = audios.map(s => {
+        const langRaw = String(s.tags?.language || '').trim();
+        const titleRaw = String(s.tags?.title || '').trim();
+        const pt = isPtLang(langRaw, titleRaw);
+        const lang = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
+        const codec = String(s.codec_name || '').toUpperCase();
+        const ch = formatChannels(s.channels, s.channel_layout);
+        const atmos = /atmos/i.test(`${s.profile || ''} ${titleRaw}`) ? ' Atmos' : '';
+        return { pt, text: `${lang} (${[codec, ch].filter(Boolean).join(' ')}${atmos})` };
+      });
+      mapped.sort((a, b) => Number(b.pt) - Number(a.pt));
+      rows.push({
+        label: `Áudio (${audios.length})`,
+        value: mapped.slice(0, 6).map(x => x.text).join(', ') + (mapped.length > 6 ? ` +${mapped.length - 6}` : ''),
+        highlight: mapped.some(x => x.pt)
+      });
+    }
+    if (subs.length) {
+      const seen = new Set();
+      const list = [];
+      for (const s of subs) {
+        const langRaw = String(s.tags?.language || '').trim();
+        const titleRaw = String(s.tags?.title || '').trim();
+        const pt = isPtLang(langRaw, titleRaw);
+        const key = pt ? 'PT-BR/PT' : (langRaw ? langRaw.toUpperCase() : 'UND');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({ pt, key });
+      }
+      list.sort((a, b) => Number(b.pt) - Number(a.pt));
+      rows.push({
+        label: `Legendas (${subs.length})`,
+        value: list.slice(0, 8).map(x => x.key).join(', ') + (list.length > 8 ? ` +${list.length - 8}` : ''),
+        highlight: list.some(x => x.pt)
+      });
+    }
+    const dur = parseFloat(mi.format?.duration);
+    if (Number.isFinite(dur) && dur > 0) {
+      rows.push({ label: 'Duração', value: `${Math.floor(dur / 3600)}h ${Math.floor((dur % 3600) / 60)}m`, highlight: false });
+    }
+    return rows.length ? rows : null;
+  }
+  async function fetchDmmMediaInfo(rawHashOrMagnet) {
+    if (!IS_DMM) return { error: 'Disponível apenas no DMM.' };
+    const hash = extractHash(rawHashOrMagnet);
+    if (!hash) return { error: 'Hash/magnet inválido (precisa de 40 caracteres hex).' };
+    if (mediaInfoCache.has(hash)) return mediaInfoCache.get(hash);
+    try {
+      const res = await fetch(`/api/torrents/mediainfo?hash=${hash}`, { credentials: 'same-origin' });
+      let result;
+      if (res.status === 404) result = { error: 'Sem snapshot de MediaInfo no DMM para este release.' };
+      else if (res.status === 429) result = { error: 'Limite temporário do DMM atingido. Tente novamente em instantes.' };
+      else if (!res.ok) result = { error: `DMM: HTTP ${res.status}.` };
+      else {
+        const data = await res.json();
+        const rows = parseMediaInfo(data);
+        result = rows ? { hash, rows } : { error: 'Snapshot sem detalhes de faixas de vídeo/áudio.' };
+      }
+      if (res.status !== 429) {
+        if (mediaInfoCache.size >= 64) mediaInfoCache.delete(mediaInfoCache.keys().next().value);
+        mediaInfoCache.set(hash, result);
+      }
+      return result;
+    } catch {
+      return { error: 'Falha ao consultar MediaInfo no DMM.' };
+    }
+  }
+  function renderMediaInfoRows(container, res) {
+    container.replaceChildren();
+    if (!res) return;
+    if (res.error) {
+      const p = document.createElement('div');
+      p.className = 'tbwd-mi-msg';
+      p.textContent = res.error;
+      container.appendChild(p);
+      return;
+    }
+    for (const row of res.rows) {
+      const line = document.createElement('div');
+      line.className = `tbwd-mi-row${row.highlight ? ' tbwd-mi-pt' : ''}`;
+      const k = document.createElement('strong');
+      k.textContent = `${row.label}: `;
+      line.append(k, document.createTextNode(row.value));
+      container.appendChild(line);
+    }
+  }
+  async function fetchAccountInfo(force = false) {
+    const key = keyNow();
+    if (!key || blockedAuth || accountLoading) return;
+    if (!force && accountInfo && Date.now() - accountFetchedAt < ACCOUNT_TTL) return;
+    accountLoading = true;
+    try {
+      const res = await request(`${API}/user/me?settings=true&download_stats=true`, `Bearer ${key}`);
+      if (res.status >= 200 && res.status < 300) {
+        const body = JSON.parse(res.responseText);
+        if (body?.success === true && body.data) {
+          accountInfo = body.data;
+          accountFetchedAt = Date.now();
+          renderPanel();
+        }
+      }
+    } catch { /* consulta opcional ao abrir o painel */ }
+    finally { accountLoading = false; }
+  }
+  async function fetchQueued() {
+    const key = keyNow();
+    if (!key || blockedAuth || queuedLoading) return;
+    queuedLoading = true;
+    try {
+      const res = await request(`${API}/queued/getqueued?bypass_cache=true&limit=50`, `Bearer ${key}`);
+      if (res.status >= 200 && res.status < 300) {
+        const body = JSON.parse(res.responseText);
+        if (body?.success === true) {
+          queuedItems = Array.isArray(body.data) ? body.data : body.data ? [body.data] : [];
+          renderPanel();
+        }
+      }
+    } catch { /* fila opcional */ }
+    finally { queuedLoading = false; }
+  }
+  async function controlDownload(kind, id, operation, btn) {
+    const key = keyNow();
+    if (!key) return;
+    if (operation === 'delete' && !confirm('Excluir este item do TorBox?')) return;
+    const map = {
+      torrents: { path: '/torrents/controltorrent', field: 'torrent_id' },
+      usenet: { path: '/usenet/controlusenetdownload', field: 'usenet_id' },
+      webdl: { path: '/webdl/controlwebdownload', field: 'webdl_id' },
+      queued: { path: '/queued/controlqueued', field: 'queued_id' }
+    };
+    const cfg = map[kind];
+    if (!cfg) return;
+    const prevText = btn?.textContent || '';
+    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    try {
+      const res = await request(`${API}${cfg.path}`, `Bearer ${key}`, {
+        method: 'POST',
+        body: { [cfg.field]: Number(id), operation }
+      });
+      checkHttp(res, 'TorBox');
+      const body = JSON.parse(res.responseText);
+      if (body?.success !== true) throw error(body?.detail || 'TorBox recusou a ação.');
+      notify(body.detail || 'Ação executada no TorBox.');
+      if (kind === 'queued') void fetchQueued();
+      schedule(0);
+    } catch (e) {
+      notify(e?.message || 'Não foi possível executar a ação no TorBox.');
+      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+    }
+  }
+  async function openInInfuse(item, btn) {
+    const key = keyNow();
+    if (!key) return;
+    const file = pickVideoFile(item.files);
+    if (!file) { notify('Nenhum arquivo disponível para abrir no Infuse.'); return; }
+    const paramByKind = { torrents: 'torrent_id', usenet: 'usenet_id', webdl: 'web_id' };
+    const idParam = paramByKind[item.kind];
+    if (!idParam) return;
+    const prevText = btn?.textContent || '';
+    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    try {
+      const qs = `token=${encodeURIComponent(key)}&${idParam}=${encodeURIComponent(item.id)}&file_id=${encodeURIComponent(file.id)}`;
+      const res = await request(`${API}/${item.kind}/requestdl?${qs}`, `Bearer ${key}`);
+      checkHttp(res, 'TorBox');
+      const body = JSON.parse(res.responseText);
+      if (body?.success !== true || typeof body.data !== 'string' || !/^https?:\/\//i.test(body.data)) {
+        throw error(body?.detail || 'Link direto indisponível.');
+      }
+      const a = document.createElement('a');
+      a.href = `infuse://x-callback-url/play?url=${encodeURIComponent(body.data)}`;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      notify('Abrindo no Infuse…');
+    } catch (e) {
+      notify(e?.message || 'Falha ao solicitar link para o Infuse.');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+    }
+  }
+  function miniBtn(text, handler, variant = '') {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `tbwd-mini${variant ? ` tbwd-mini-${variant}` : ''}`;
+    b.textContent = text;
+    b.addEventListener('click', event => { event.stopPropagation(); handler(b); });
+    return b;
+  }
   function action(text, handler, close = true, variant = '') {
     const b = document.createElement('button');
     b.type = 'button';
@@ -459,25 +779,64 @@
     header.append(title, closeBtn);
     const body = document.createElement('div');
     body.className = 'tbwd-body';
+    panelAccount = document.createElement('div');
+    panelAccount.className = 'tbwd-account';
+    panelAccount.hidden = true;
     panelDetail = document.createElement('p');
     panelDetail.className = 'tbwd-detail';
     panelDetail.setAttribute('aria-live', 'polite');
+    panelSections = document.createElement('div');
+    panelSections.className = 'tbwd-sections';
     panelPause = action('', togglePause, false);
     const actions = document.createElement('div');
     actions.className = 'tbwd-actions';
-    actions.append(
+    const actionNodes = [
       action('Verificar e atualizar agora', requestManual, true, 'primary'),
-      panelPause,
+      panelPause
+    ];
+    if (IS_DMM) actionNodes.push(action('Consultar MediaInfo (DMM)', toggleMediaLookup, false));
+    actionNodes.push(
       action('Definir/trocar API key', configure),
       action('Ver diagnóstico', toggleDiagnostics, false),
-      action('Apagar chave armazenada', forget, true, 'danger'));
+      action('Apagar chave armazenada', forget, true, 'danger')
+    );
+    actions.append(...actionNodes);
+    if (IS_DMM) {
+      panelMediaBox = document.createElement('div');
+      panelMediaBox.className = 'tbwd-mi-box';
+      panelMediaBox.hidden = true;
+      const row = document.createElement('div');
+      row.className = 'tbwd-mi-form';
+      panelMediaInput = document.createElement('input');
+      panelMediaInput.type = 'text';
+      panelMediaInput.className = 'tbwd-mi-input';
+      panelMediaInput.placeholder = 'Cole magnet (Copy) ou hash 40-hex…';
+      panelMediaInput.setAttribute('aria-label', 'Magnet ou hash do release');
+      panelMediaInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); void runMediaLookup(); }
+      });
+      const pasteBtn = miniBtn('Colar', async () => {
+        try {
+          const clip = await navigator.clipboard.readText();
+          if (clip) { panelMediaInput.value = clip.trim(); void runMediaLookup(); return; }
+        } catch { /* iOS pode exigir colagem manual no campo */ }
+        panelMediaInput.focus();
+      });
+      const goBtn = miniBtn('Ver', () => void runMediaLookup(), 'primary');
+      row.append(panelMediaInput, pasteBtn, goBtn);
+      panelMediaOut = document.createElement('div');
+      panelMediaOut.className = 'tbwd-mi-result';
+      panelMediaBox.append(row, panelMediaOut);
+    }
     panelDiag = document.createElement('div');
     panelDiag.className = 'tbwd-diag';
     panelDiag.hidden = true;
     panelDiagText = document.createElement('pre');
     panelCopy = action('Copiar diagnóstico', copyDiagnostics, false);
     panelDiag.append(panelDiagText, panelCopy);
-    body.append(panelDetail, actions, panelDiag);
+    body.append(panelAccount, panelDetail, panelSections, actions);
+    if (panelMediaBox) body.appendChild(panelMediaBox);
+    body.appendChild(panelDiag);
     panel.append(header, body);
     document.body.appendChild(panel);
     document.addEventListener('pointerdown', event => {
@@ -487,6 +846,17 @@
       if (event.key === 'Escape' && panelOpen()) { closePanel(); button.focus(); }
     });
   }
+  function toggleMediaLookup() {
+    if (!panelMediaBox) return;
+    panelMediaBox.hidden = !panelMediaBox.hidden;
+    if (!panelMediaBox.hidden) panelMediaInput?.focus();
+  }
+  async function runMediaLookup() {
+    if (!panelMediaInput || !panelMediaOut) return;
+    panelMediaOut.textContent = 'Consultando MediaInfo no DMM…';
+    const res = await fetchDmmMediaInfo(panelMediaInput.value);
+    renderMediaInfoRows(panelMediaOut, res);
+  }
   function placePanel() {
     if (!panelOpen() || !button) return;
     // Posição pelo retângulo do botão: funciona com bottom em px ou calc().
@@ -495,9 +865,179 @@
     panel.style.left = `${Math.max(8, Math.round(rect.left))}px`;
     panel.style.bottom = `${Math.max(8, Math.round(height - rect.top + 8))}px`;
   }
+  function renderAccountBar() {
+    if (!panelAccount) return;
+    if (!accountInfo || !keyNow()) { panelAccount.hidden = true; return; }
+    const planMeta = PLAN_INFO[accountInfo.plan] || { name: `Plano ${accountInfo.plan}`, slots: 0 };
+    const totalSlots = planMeta.slots + (Number(accountInfo.additional_concurrent_slots) || 0);
+    const pills = [
+      { text: planMeta.name, tone: accountInfo.plan === 0 ? 'warn' : 'info' },
+      { text: `Slots ${liveActiveSlots}/${totalSlots}`, tone: totalSlots > 0 && liveActiveSlots >= totalSlots ? 'warn' : 'ok' }
+    ];
+    const exp = formatExpiry(accountInfo.premium_expires_at);
+    if (exp) pills.push(exp);
+    else if (accountInfo.is_subscribed === false && accountInfo.plan !== 0) pills.push({ text: 'Sem assinatura', tone: 'danger' });
+    panelAccount.replaceChildren(...pills.map(p => {
+      const s = document.createElement('span');
+      s.className = `tbwd-pill tbwd-pill-${p.tone}`;
+      s.textContent = p.text;
+      return s;
+    }));
+    panelAccount.hidden = false;
+  }
+  function buildItemMediaButton(hash, card) {
+    const key = hash.toLowerCase();
+    let slot = null;
+    const ensureSlot = () => {
+      if (!slot) {
+        slot = document.createElement('div');
+        slot.className = 'tbwd-mi-result';
+        card.appendChild(slot);
+      }
+      return slot;
+    };
+    const btn = miniBtn('MI', async b => {
+      if (openMediaHashes.has(key)) {
+        openMediaHashes.delete(key);
+        if (slot) slot.hidden = true;
+        return;
+      }
+      openMediaHashes.add(key);
+      const box = ensureSlot();
+      box.hidden = false;
+      box.textContent = 'Consultando…';
+      b.disabled = true;
+      const res = await fetchDmmMediaInfo(key);
+      b.disabled = false;
+      if (openMediaHashes.has(key)) renderMediaInfoRows(box, res);
+    });
+    if (openMediaHashes.has(key) && mediaInfoCache.has(key)) {
+      const box = ensureSlot();
+      renderMediaInfoRows(box, mediaInfoCache.get(key));
+    }
+    return btn;
+  }
+  function renderPanelSections() {
+    if (!panelSections) return;
+    const nodes = [];
+    const makeSection = (heading, count) => {
+      const sec = document.createElement('div');
+      sec.className = 'tbwd-sec';
+      const h = document.createElement('div');
+      h.className = 'tbwd-sec-title';
+      h.textContent = count !== undefined ? `${heading} (${count})` : heading;
+      sec.appendChild(h);
+      return sec;
+    };
+    if (liveActive.length) {
+      const sec = makeSection('Em andamento', liveActive.length);
+      for (const item of liveActive) {
+        const card = document.createElement('div');
+        card.className = 'tbwd-item';
+        const top = document.createElement('div');
+        top.className = 'tbwd-item-top';
+        const badge = document.createElement('span');
+        badge.className = 'tbwd-badge';
+        badge.textContent = KIND_BADGE[item.kind] || item.kind;
+        const name = document.createElement('span');
+        name.className = 'tbwd-item-name';
+        name.textContent = item.name;
+        top.append(badge, name);
+        const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
+        const bar = document.createElement('div');
+        bar.className = 'tbwd-bar';
+        const fill = document.createElement('div');
+        fill.className = 'tbwd-bar-fill';
+        fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+        const meta = document.createElement('div');
+        meta.className = 'tbwd-item-meta';
+        meta.textContent = [`${pct}%`, formatSpeed(item.speed), formatEta(item.eta) ? `ETA ${formatEta(item.eta)}` : '', item.state]
+          .filter(Boolean).join(' • ');
+        const btns = document.createElement('div');
+        btns.className = 'tbwd-item-btns';
+        const st = item.state.toLowerCase();
+        if (item.kind === 'torrents') {
+          if (/paused|stalled|stopped/.test(st)) btns.appendChild(miniBtn('Retomar', b => void controlDownload('torrents', item.id, 'resume', b)));
+          btns.appendChild(miniBtn('Reanunciar', b => void controlDownload('torrents', item.id, 'reannounce', b)));
+          if (IS_DMM && /^[a-f0-9]{40}$/i.test(item.hash)) btns.appendChild(buildItemMediaButton(item.hash, card));
+        } else if (item.kind === 'usenet') {
+          const isPaused = /paused|stopped/.test(st);
+          btns.appendChild(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', item.id, isPaused ? 'resume' : 'pause', b)));
+        }
+        btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger'));
+        card.append(top, bar, meta, btns);
+        sec.appendChild(card);
+      }
+      nodes.push(sec);
+    }
+    if (queuedItems.length) {
+      const sec = makeSection('Na fila', queuedItems.length);
+      for (const q of queuedItems.slice(0, 6)) {
+        const card = document.createElement('div');
+        card.className = 'tbwd-item';
+        const top = document.createElement('div');
+        top.className = 'tbwd-item-top';
+        const badge = document.createElement('span');
+        badge.className = 'tbwd-badge';
+        badge.textContent = KIND_BADGE[KIND_FROM_TYPE[q.type]] || String(q.type || 'Q').toUpperCase();
+        const name = document.createElement('span');
+        name.className = 'tbwd-item-name';
+        name.textContent = String(q.name_override || q.name || `#${q.id}`);
+        top.append(badge, name);
+        const btns = document.createElement('div');
+        btns.className = 'tbwd-item-btns';
+        btns.append(
+          miniBtn('Iniciar', b => void controlDownload('queued', q.id, 'start', b), 'primary'),
+          miniBtn('Remover', b => void controlDownload('queued', q.id, 'delete', b), 'danger')
+        );
+        card.append(top, btns);
+        sec.appendChild(card);
+      }
+      nodes.push(sec);
+    }
+    if (liveReady.length) {
+      const sec = makeSection('Prontos recentes');
+      for (const item of liveReady) {
+        const card = document.createElement('div');
+        card.className = 'tbwd-item';
+        const top = document.createElement('div');
+        top.className = 'tbwd-item-top';
+        const badge = document.createElement('span');
+        badge.className = 'tbwd-badge';
+        badge.textContent = KIND_BADGE[item.kind] || item.kind;
+        const name = document.createElement('span');
+        name.className = 'tbwd-item-name';
+        name.textContent = item.name;
+        top.append(badge, name);
+        const exp = formatExpiry(item.expires_at);
+        const metaParts = [formatBytes(item.size)];
+        if (item.airlocked) metaParts.push('Airlocked');
+        if (exp && exp.tone !== 'ok') metaParts.push(exp.text);
+        const meta = document.createElement('div');
+        meta.className = 'tbwd-item-meta';
+        meta.textContent = metaParts.filter(Boolean).join(' • ');
+        const btns = document.createElement('div');
+        btns.className = 'tbwd-item-btns';
+        btns.appendChild(miniBtn('▶ Infuse', b => void openInInfuse(item, b), 'primary'));
+        if (IS_DMM && item.kind === 'torrents' && /^[a-f0-9]{40}$/i.test(item.hash)) {
+          btns.appendChild(buildItemMediaButton(item.hash, card));
+        }
+        btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger'));
+        card.append(top);
+        if (meta.textContent) card.appendChild(meta);
+        card.appendChild(btns);
+        sec.appendChild(card);
+      }
+      nodes.push(sec);
+    }
+    panelSections.replaceChildren(...nodes);
+  }
   function renderPanel() {
     if (!panelOpen()) return;
+    renderAccountBar();
     panelDetail.textContent = detail;
+    renderPanelSections();
     panelPause.textContent = paused() ? 'Retomar acompanhamento' : 'Pausar acompanhamento';
     if (!panelDiag.hidden) panelDiagText.textContent = diagnosticsText();
   }
@@ -507,11 +1047,17 @@
     button.setAttribute('aria-expanded', 'true');
     placePanel();
     renderPanel();
+    if (keyNow() && !blockedAuth) {
+      void fetchAccountInfo();
+      void fetchQueued();
+    }
   }
   function closePanel() {
     if (!panel) return;
     panel.hidden = true;
     panelDiag.hidden = true;
+    openMediaHashes.clear();
+    if (panelMediaBox) panelMediaBox.hidden = true;
     button?.setAttribute('aria-expanded', 'false');
   }
   function togglePanel() {
@@ -525,6 +1071,11 @@
   async function copyDiagnostics() {
     const text = diagnosticsText();
     try {
+      if (typeof GM_setClipboard === 'function') {
+        GM_setClipboard(text, 'text');
+        panelCopy.textContent = 'Copiado';
+        return;
+      }
       await navigator.clipboard.writeText(text);
       panelCopy.textContent = 'Copiado';
     } catch {
@@ -539,15 +1090,16 @@
   }
 
   // ------------------------------------------------------------ Configuração
-  const emptyState = () => ({ version: 2, ready: { torrents: [], usenet: [] }, lastRefresh: 0 });
+  const emptyState = () => ({ version: 2, ready: { torrents: [], usenet: [], webdl: [] }, lastRefresh: 0 });
   function stateNow() {
     const s = read(STATE, null);
-    const valid = s?.version === 2 && KINDS.every(kind =>
+    const baseValid = s?.version === 2 && ['torrents', 'usenet'].every(kind =>
       Array.isArray(s.ready?.[kind]) && s.ready[kind].every(v => typeof v === 'string'));
-    if (!valid) return emptyState();
+    if (!baseValid) return emptyState();
+    const webdl = Array.isArray(s.ready?.webdl) && s.ready.webdl.every(v => typeof v === 'string') ? s.ready.webdl : [];
     const lastRefresh = Number.isFinite(s.lastRefresh) && s.lastRefresh >= 0
       && s.lastRefresh <= Date.now() ? s.lastRefresh : 0;
-    return { version: 2, ready: s.ready, lastRefresh };
+    return { version: 2, ready: { torrents: s.ready.torrents, usenet: s.ready.usenet, webdl }, lastRefresh };
   }
   function pollDelay() {
     return activeCount > 0 || Date.now() < successUntil || Date.now() < actionBoostUntil ? ACTIVE_POLL : POLL;
@@ -583,6 +1135,8 @@
     pendingDownloads = 0; unknownCount = 0; activeCount = 0;
     successUntil = 0; actionBoostUntil = 0; boostPending = false;
     lastReady = {}; lastCounts = {};
+    liveActive = []; liveReady = []; liveActiveSlots = 0;
+    accountInfo = null; accountFetchedAt = 0; queuedItems = []; unifiedFallback = false;
     clearTimeout(successTimer);
     for (const kind of KINDS) {
       listRetry[kind] = 0; listFailures[kind] = 0;
@@ -666,13 +1220,20 @@
     if (panelDiag?.hidden) toggleDiagnostics();
   }
   function recordResponse(url, res) {
-    const operation = url === DAV ? 'WebDAV' : url.includes('/usenet/') ? 'Usenet' : 'Torrents';
+    const operation = url === DAV ? 'WebDAV'
+      : url.includes('/downloads/mylist') ? 'Downloads'
+      : url.includes('/user/me') ? 'Conta'
+      : url.includes('/queued/getqueued') ? 'Fila'
+      : url.includes('/control') ? 'Controle'
+      : url.includes('/requestdl') ? 'Link'
+      : url.includes('/webdl/') ? 'WebDL'
+      : url.includes('/usenet/') ? 'Usenet' : 'Torrents';
     const text = String(res.responseText || '').trim();
     const format = /^[{[]/.test(text) ? 'JSON' : /<html\b/i.test(text) ? 'HTML' : 'outro';
     // finalUrl indica se o gerenciador expõe o destino após redirecionamentos.
     const final = url === DAV ? `; finalUrl ${res.finalUrl ? 'informado' : 'ausente'}` : '';
     diagnostics.push(`${operation}: HTTP ${res.status || 0}; formato ${format}${final}`);
-    if (diagnostics.length > 8) diagnostics.shift();
+    if (diagnostics.length > 12) diagnostics.shift();
   }
   function mount() {
     if (button || !document.body) return;
@@ -721,7 +1282,7 @@
       }
       #tbwd-panel {
         box-sizing:border-box; position:fixed; margin:0; padding:0;
-        width:min(288px, calc(100vw - 16px)); max-height:70vh; overflow:hidden;
+        width:min(344px, calc(100vw - 16px)); max-height:76vh; overflow:hidden;
         display:flex; flex-direction:column;
         border:1px solid #374151; border-radius:12px; background:#111827;
         color:#e5e7eb; font:13px/1.4 ui-sans-serif,system-ui,sans-serif;
@@ -777,6 +1338,54 @@
         font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
         user-select:text; -webkit-user-select:text;
       }
+      #tbwd-panel .tbwd-account { display:flex; flex-wrap:wrap; gap:5px; margin:0 0 8px; }
+      #tbwd-panel .tbwd-account[hidden] { display:none; }
+      #tbwd-panel .tbwd-pill {
+        padding:2px 7px; border-radius:9999px; font-size:11px; font-weight:600; border:1px solid #374151;
+        background:#1f2937; color:#d1d5db;
+      }
+      #tbwd-panel .tbwd-pill-info { border-color:rgb(6 182 212 / .4); background:rgb(22 78 99 / .35); color:#67e8f9; }
+      #tbwd-panel .tbwd-pill-ok { border-color:rgb(74 222 128 / .35); background:rgb(20 83 45 / .35); color:#86efac; }
+      #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .45); background:rgb(113 63 18 / .35); color:#fde047; }
+      #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .35); color:#fca5a5; }
+      #tbwd-panel .tbwd-sec { margin:0 0 10px; display:grid; gap:6px; }
+      #tbwd-panel .tbwd-sec-title { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+      #tbwd-panel .tbwd-item {
+        padding:7px 8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:5px;
+      }
+      #tbwd-panel .tbwd-item-top { display:flex; align-items:flex-start; gap:6px; }
+      #tbwd-panel .tbwd-badge {
+        flex:0 0 auto; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700;
+        background:#1f2937; border:1px solid #4b5563; color:#93c5fd;
+      }
+      #tbwd-panel .tbwd-item-name {
+        font-size:12px; font-weight:600; color:#f3f4f6; line-height:1.25;
+        display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere;
+      }
+      #tbwd-panel .tbwd-bar { height:4px; border-radius:9999px; background:#1f2937; overflow:hidden; }
+      #tbwd-panel .tbwd-bar-fill { height:100%; background:#22d3ee; transition:width 200ms; }
+      #tbwd-panel .tbwd-item-meta { font-size:11px; color:#9ca3af; font-variant-numeric:tabular-nums; }
+      #tbwd-panel .tbwd-item-btns { display:flex; flex-wrap:wrap; gap:5px; }
+      #tbwd-panel .tbwd-mini {
+        appearance:none; -webkit-appearance:none; padding:3px 7px; border:1px solid #374151; border-radius:5px;
+        background:#1f2937; color:#e5e7eb; font:600 11px/1.2 ui-sans-serif,system-ui,sans-serif; cursor:pointer;
+        touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+      }
+      #tbwd-panel .tbwd-mini:disabled { opacity:.5; cursor:default; }
+      #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .5); background:rgb(22 78 99 / .5); color:#67e8f9; }
+      #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .4); background:rgb(127 29 29 / .3); color:#fca5a5; }
+      #tbwd-panel .tbwd-mi-box { margin:10px 0 0; padding:8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:6px; }
+      #tbwd-panel .tbwd-mi-box[hidden] { display:none; }
+      #tbwd-panel .tbwd-mi-form { display:flex; gap:5px; }
+      #tbwd-panel .tbwd-mi-input {
+        flex:1 1 auto; min-width:0; padding:4px 7px; border:1px solid #374151; border-radius:5px;
+        background:#030712; color:#f3f4f6; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
+      }
+      #tbwd-panel .tbwd-mi-result { font-size:11px; color:#d1d5db; display:grid; gap:3px; padding-top:4px; border-top:1px solid #1f2937; }
+      #tbwd-panel .tbwd-mi-result:empty { display:none; padding-top:0; border-top:0; }
+      #tbwd-panel .tbwd-mi-row { overflow-wrap:anywhere; }
+      #tbwd-panel .tbwd-mi-pt { color:#86efac; }
+      #tbwd-panel .tbwd-mi-msg { color:#9ca3af; }
     `;
     (document.head || document.documentElement).appendChild(style);
     button.id = 'tbwd-control';
@@ -806,8 +1415,8 @@
     const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
     return Number.isFinite(ms) ? Math.max(1000, ms) : fallback;
   }
-  function request(url, authorization) {
-    // URLs fixas: nenhuma chave é enviada ao DMM ou colocada na query string.
+  function request(url, authorization, opts = {}) {
+    // URLs fixas da API do TorBox / WebDAV; nenhuma chave vai para logs ou mensagens.
     return new Promise((resolve, reject) => {
       let handle;
       let settled = false;
@@ -820,13 +1429,19 @@
         if (settled) return;
         settled = true; clearTimeout(watchdog); fn(value);
       };
+      const headers = { Authorization: authorization, 'Cache-Control': 'no-cache', ...opts.headers };
+      let data;
+      if (opts.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        data = JSON.stringify(opts.body);
+      }
       try {
         handle = GM_xmlhttpRequest({
-          method: 'GET', url, timeout: 30000, anonymous: true,
+          method: opts.method || 'GET', url, data, timeout: 30000, anonymous: true,
           // "redirect" é extensão do Tampermonkey; gerenciadores que a ignoram
           // seguem o redirecionamento. Nesse caso valem finalUrl e validWebDAV.
-          redirect: url === DAV ? 'follow' : 'error',
-          headers: { Authorization: authorization, 'Cache-Control': 'no-cache' },
+          redirect: opts.redirect || (url === DAV ? 'follow' : 'error'),
+          headers,
           onload: finish(res => { recordResponse(url, res); resolve(res); }),
           onerror: finish(() => reject(error('Falha de conexão.'))),
           ontimeout: finish(() => reject(error('Tempo limite de conexão.'))),
@@ -872,6 +1487,45 @@
   }
 
   // ----------------------------------------------------------- Listas TorBox
+  async function listUnified(key, rev) {
+    const all = new Map();
+    const byKind = { torrents: [], usenet: [], webdl: [] };
+    for (let page = 0; page < 100; page++) {
+      checkActive(key, rev);
+      const wait = apiPauseRemaining(key);
+      if (wait > 0) throw Object.assign(error('TorBox: aguardando o limite compartilhado da API.', false, wait), { rateLimited: true });
+      const url = `${API}/downloads/mylist?bypass_cache=true&files=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`;
+      const res = await request(url, `Bearer ${key}`);
+      checkCurrent(key, rev);
+      if (res.status === 404 || res.status === 410) throw Object.assign(error('Endpoint unificado indisponível.'), { fallback: true });
+      try { checkHttp(res, 'TorBox'); }
+      catch (e) {
+        if (e.rateLimited) rememberApiPause(key, rev, e.wait);
+        throw e;
+      }
+      let body;
+      try { body = JSON.parse(res.responseText); } catch { throw error('TorBox: resposta inválida.'); }
+      if (body?.success !== true || !Array.isArray(body.data)) {
+        const auth = /AUTH|INVALID_API_KEY|UNAUTHORIZED|BAD_TOKEN|PLAN_RESTRICTED_FEATURE|UPGRADE_REQUIRED/i.test(String(body?.error || ''));
+        throw error('TorBox: a API não confirmou uma lista válida.', auth);
+      }
+      let added = 0;
+      for (const item of body.data) {
+        if (item?.id === undefined || item.id === null) throw error('TorBox: item sem identificador.');
+        const kind = KIND_FROM_TYPE[item.download_type];
+        if (!kind) continue;
+        const composite = `${kind}:${item.id}`;
+        if (!all.has(composite)) added++;
+        all.set(composite, { kind, item });
+      }
+      if (body.data.length < PAGE_SIZE) {
+        for (const entry of all.values()) byKind[entry.kind].push(entry.item);
+        return byKind;
+      }
+      if (!added) throw error('TorBox: paginação repetida; acompanhamento preservado.');
+    }
+    throw error('TorBox: lista grande demais para uma verificação completa.');
+  }
   async function list(kind, key, rev) {
     const all = new Map();
     for (let page = 0; page < 100; page++) {
@@ -907,8 +1561,56 @@
   function ready(item) {
     // progress da API usa 0..1; 1 não garante processamento/finalização.
     // download_finished sozinho também não garante que os dados ainda existam.
-    return item.download_finished === true && item.download_present === true
-      && Array.isArray(item.files) && item.files.length > 0;
+    if (!Array.isArray(item.files) || item.files.length === 0) return false;
+    if (typeof item.download_finished === 'boolean' || typeof item.download_present === 'boolean') {
+      return item.download_finished === true && item.download_present === true;
+    }
+    const st = String(item.download_state || '').toLowerCase();
+    return (item.progress === 1 || item.cached === true) &&
+      !/error|failed|cancel|expired|missingfiles|dead|deleted|removed|downloading|metadl|checking|processing|repair|unpack|extract|verif|moving/.test(st);
+  }
+  function normalizeDownloadItem(item, kind) {
+    return {
+      kind,
+      id: item.id,
+      name: String(item.name || `#${item.id}`),
+      hash: String(item.hash || ''),
+      size: Number(item.size) || 0,
+      progress: Number(item.progress) || 0,
+      speed: Number(item.download_speed) || 0,
+      eta: Number(item.eta) || 0,
+      state: String(item.download_state || ''),
+      active: item.active === true,
+      airlocked: item.airlocked === true,
+      created_at: String(item.created_at || ''),
+      expires_at: String(item.expires_at || ''),
+      files: Array.isArray(item.files) ? item.files.map(f => ({ id: f.id, name: String(f.name || ''), size: Number(f.size) || 0 })) : []
+    };
+  }
+  function captureLiveItems(byKind) {
+    const activeList = [];
+    const readyList = [];
+    let slots = 0;
+    for (const kind of KINDS) {
+      const items = byKind[kind];
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item.active === true) slots++;
+        const isReady = ready(item);
+        const st = String(item.download_state || '').toLowerCase();
+        const isDead = /error|failed|cancel|expired|missingfiles|dead|deleted|removed/.test(st);
+        if (isReady) readyList.push(normalizeDownloadItem(item, kind));
+        if (!isDead && (item.active === true || (!isReady && item.download_finished !== true && item.active !== false))) {
+          activeList.push(normalizeDownloadItem(item, kind));
+        }
+      }
+    }
+    const byNewest = (a, b) => b.created_at.localeCompare(a.created_at) || Number(b.id) - Number(a.id);
+    activeList.sort(byNewest);
+    readyList.sort(byNewest);
+    liveActiveSlots = slots;
+    liveActive = activeList.slice(0, 8);
+    liveReady = readyList.slice(0, 5);
   }
   async function identity(item, kind, key, rev) {
     // Compara os campos exatos antes de ordenar/calcular SHA novamente.
@@ -1229,15 +1931,18 @@
       'Resposta válida recebida do WebDAV. Atualize a biblioteca no Infuse.' + pendingDetail());
     return POLL;
   }
+  async function buildKindResult(kind, items, key, rev) {
+    const available = items.filter(ready);
+    const ids = await Promise.all(available.map(item => identity(item, kind, key, rev)));
+    checkActive(key, rev);
+    return { items, ids: [...ids].sort(), counts: new Map(ids.map((id, i) => [id, available[i].files.length])) };
+  }
   async function fetchKind(kind, key, rev) {
     try {
       checkActive(key, rev);
       if (Date.now() < listRetry[kind]) return { skipped: true };
       const items = await list(kind, key, rev);
-      const available = items.filter(ready);
-      const ids = await Promise.all(available.map(item => identity(item, kind, key, rev)));
-      checkActive(key, rev);
-      return { items, ids: [...ids].sort(), counts: new Map(ids.map((id, i) => [id, available[i].files.length])) };
+      return await buildKindResult(kind, items, key, rev);
     } catch (e) { return { error: e }; }
   }
   function absorbKind(ctx, kind, result, key, rev) {
@@ -1286,15 +1991,27 @@
   async function pollLists(key, rev) {
     const ctx = { current: {}, fileCounts: {}, completed: new Set(), unavailable: new Set(),
       updated: false, delay: POLL, fatal: null, reconciliation: Promise.resolve() };
-    // No máximo duas listagens simultâneas. Cada resultado é reconciliado
-    // ao chegar: um endpoint lento não retém o refresh do endpoint saudável.
+    if (!unifiedFallback) {
+      try {
+        const byKind = await listUnified(key, rev);
+        const results = await Promise.all(KINDS.map(kind => buildKindResult(kind, byKind[kind], key, rev)));
+        for (let i = 0; i < KINDS.length; i++) absorbKind(ctx, KINDS[i], results[i], key, rev);
+        captureLiveItems(byKind);
+        await reconcile(ctx, key, rev);
+        return ctx.delay;
+      } catch (e) {
+        if (!e?.fallback) throw e;
+        unifiedFallback = true;
+      }
+    }
+    const collected = {};
+    // Fallback por tipo se o endpoint unificado não estiver disponível.
     await Promise.all(KINDS.map(async kind => {
       const result = await fetchKind(kind, key, rev);
       if (ctx.fatal) return;
+      if (result.items) collected[kind] = result.items;
       try { absorbKind(ctx, kind, result, key, rev); }
       catch (e) { ctx.fatal = e; return; }
-      // Respostas que chegarem antes do envio do refresh são agrupadas;
-      // os refreshes continuam estritamente em série.
       ctx.reconciliation = ctx.reconciliation.then(async () => {
         if (ctx.fatal) return;
         try { await reconcile(ctx, key, rev); } catch (e) { ctx.fatal = e; }
@@ -1302,6 +2019,8 @@
       await ctx.reconciliation;
     }));
     if (ctx.fatal) throw ctx.fatal;
+    captureLiveItems(collected);
+    if (panelOpen()) renderPanel();
     return ctx.delay;
   }
   function cycleFailure(e, key, rev) {
@@ -1368,7 +2087,7 @@
   const DV_TOKEN = '\\b(dv|dovi|dolby.?vision)\\b';
   const HDR10P_TOKEN = '\\bhdr10(?:\\+|(?:[-._]?plus|p)\\b)';
   // Grupos oficiais do TRaSH Guides (docs/json/{radarr,sonarr}/cf/web-tier-0x e remux-tier-0x,
-  // conferidos em 25/11/2026). O Sonarr não define Remux Tier 3.
+  // conferidos em 04/12/2026). O Sonarr não define Remux Tier 3.
   const TRASH = {
     web: {
       label: 'WEB-DL', token: '\\bweb.?dl\\b',
@@ -1766,6 +2485,7 @@
       return;
     }
     if (autoMoreBaseCount < 0) return;
+    if (autoMoreTimer && autoMoreNextAt > Date.now()) return;
     const btn = findShowMoreButton();
     if (!btn) {
       if (!document.querySelector('[data-testid="search-source-progress"]')) {
