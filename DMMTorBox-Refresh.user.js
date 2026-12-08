@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.93
+// @version      0.94
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,14 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.94:
+ *   - Reposicionamento dinâmico em tempo real pelo visualViewport: mantém botão flutuante e painel
+ *     ancorados acima do teclado virtual no iOS Safari/mobile (com compensação de offsetTop/offsetLeft,
+ *     redimensionamento de maxHeight/maxWidth, scroll do visualViewport, ResizeObserver no painel e
+ *     estabilização após focusin/focusout).
+ *   - Proteção anti-zoom automático no iOS (font-size: 16px em campos de toque) e contenção de rolagem
+ *     no corpo do painel (overscroll-behavior: contain).
  *
  * 0.93:
  *   - Cascata completa de MediaInfo em 3 camadas: 1) snapshot do DMM (/api/torrents/mediainfo);
@@ -202,7 +210,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.93';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.94';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -302,6 +310,8 @@
   let anchor = null;
   let anchorObserver = null;
   let layoutFrame = 0;
+  let focusSettleA = 0;
+  let focusSettleB = 0;
   let timer = null;
   let running = false;
   let blockedAuth = false;
@@ -359,10 +369,38 @@
   const toHex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 
   // ----------------------------------------------------------- Posicionamento
-  function placement() {
-    const base = { left: IS_DMM ? '16px' : '10px', right: 'auto', top: 'auto',
-      bottom: IS_DMM ? '4px'
-        : 'calc(110px + env(safe-area-inset-bottom, 0px))' };
+  function setStyle(el, prop, value) {
+    if (el && el.style[prop] !== value) el.style[prop] = value;
+  }
+  function clearFocusTimers() {
+    clearTimeout(focusSettleA);
+    clearTimeout(focusSettleB);
+    focusSettleA = 0;
+    focusSettleB = 0;
+  }
+  function viewportMetrics() {
+    const layoutW = document.documentElement.clientWidth || window.innerWidth || 0;
+    const layoutH = document.documentElement.clientHeight || window.innerHeight || 0;
+    const vv = window.visualViewport;
+    if (!vv || !Number.isFinite(vv.height) || vv.height <= 0) {
+      return {
+        left: 0, top: 0, width: layoutW, height: layoutH,
+        layoutW, layoutH, shifted: false, kbOpen: false
+      };
+    }
+    const width = Math.max(0, vv.width || layoutW);
+    const height = Math.max(0, vv.height);
+    const offsetLeft = Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
+    const offsetTop = Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+    const scale = Number.isFinite(vv.scale) && vv.scale > 0 ? vv.scale : 1;
+    // height * scale separa encolhimento real do teclado de pinch-zoom no Safari iOS.
+    const kbOpen = (layoutH - height * scale) > 80;
+    const shifted = kbOpen || (layoutH - height) > 20 || offsetTop > 1 || offsetLeft > 1 || scale > 1.01;
+    return { left: offsetLeft, top: offsetTop, width, height, layoutW, layoutH, shifted, kbOpen };
+  }
+  function placement(vp = viewportMetrics()) {
+    let baseLeft = IS_DMM ? 16 : 10;
+    let anchorBottom = null;
     if (IS_DMM) {
       // No celular, o DMM oculta o indicador nativo. A posição base é independente.
       const target = document.querySelector(ANCHOR_SELECTOR)?.closest('.fixed');
@@ -377,21 +415,45 @@
           anchor.style.setProperty('bottom', '4px', 'important');
         const css = getComputedStyle(anchor);
         const bottom = parseFloat(css.bottom);
+        const cssLeft = parseFloat(css.left);
         if (css.position === 'fixed' && Number.isFinite(bottom)) {
-          base.left = css.left;
-          base.bottom = `${Math.round(bottom + anchor.getBoundingClientRect().height + 8)}px`;
+          if (Number.isFinite(cssLeft)) baseLeft = cssLeft;
+          anchorBottom = Math.round(bottom + anchor.getBoundingClientRect().height + 8);
         }
       }
     }
-    return base;
+    if (!vp.shifted) {
+      return {
+        left: `${Math.round(baseLeft)}px`,
+        right: 'auto',
+        top: 'auto',
+        bottom: anchorBottom !== null ? `${anchorBottom}px`
+          : IS_DMM ? '4px' : 'calc(110px + env(safe-area-inset-bottom, 0px))'
+      };
+    }
+    // Com teclado virtual, zoom ou rolagem do visualViewport, ancora por top/left no espaço visual.
+    const btnH = button?.offsetHeight || 36;
+    const btnW = button?.offsetWidth || 36;
+    const bottomGap = vp.kbOpen ? 8 : anchorBottom !== null ? anchorBottom : IS_DMM ? 4 : 110;
+    const minTop = vp.top + 8;
+    const btnTop = Math.max(minTop, vp.top + vp.height - btnH - bottomGap);
+    const maxLeft = Math.max(vp.left + 8, vp.left + vp.width - btnW - 8);
+    const btnLeft = Math.min(Math.max(vp.left + 8, vp.left + baseLeft), maxLeft);
+    return {
+      left: `${Math.round(btnLeft)}px`,
+      right: 'auto',
+      top: `${Math.round(btnTop)}px`,
+      bottom: 'auto'
+    };
   }
   function updatePlacement() {
     if (!button) return;
+    const vp = viewportMetrics();
     // Evita reescrever estilos e invalidar layout sem alteração real.
-    for (const [property, value] of Object.entries(placement())) {
-      if (button.style[property] !== value) button.style[property] = value;
+    for (const [property, value] of Object.entries(placement(vp))) {
+      setStyle(button, property, value);
     }
-    placePanel();
+    placePanel(vp);
   }
 
   function queuePlacement() {
@@ -401,12 +463,23 @@
       updatePlacement();
     });
   }
+  function scheduleFocusPlacement(event) {
+    const t = event?.target;
+    if (!t || t.nodeType !== 1) return;
+    if (!t.matches?.('input, textarea, select') && !t.isContentEditable) return;
+    queuePlacement();
+    clearFocusTimers();
+    // O Safari iOS anima o teclado e pode atrasar o ajuste final de visualViewport.offsetTop.
+    focusSettleA = setTimeout(() => { focusSettleA = 0; queuePlacement(); }, 150);
+    focusSettleB = setTimeout(() => { focusSettleB = 0; queuePlacement(); }, 360);
+  }
   function watchPlacement() {
     if (typeof ResizeObserver === 'function') {
       anchorObserver = new ResizeObserver(queuePlacement);
       if (anchor) anchorObserver.observe(anchor);
       const sizeObserver = new ResizeObserver(queuePlacement);
       sizeObserver.observe(button);
+      if (panel) sizeObserver.observe(panel);
     }
     if (IS_DMM) {
       // Observador único em document.body: reposiciona o balão e sincroniza a barra de filtros,
@@ -446,6 +519,9 @@
     window.addEventListener('resize', queuePlacement);
     window.addEventListener('pageshow', queuePlacement);
     window.visualViewport?.addEventListener('resize', queuePlacement);
+    window.visualViewport?.addEventListener('scroll', queuePlacement);
+    document.addEventListener('focusin', scheduleFocusPlacement, true);
+    document.addEventListener('focusout', scheduleFocusPlacement, true);
     updatePlacement();
   }
 
@@ -1890,6 +1966,7 @@
       p.hidden = id !== tab;
     }
     renderPanel();
+    placePanel();
   }
   function closeOptionBoxes() {
     openOptBox = '';
@@ -1903,7 +1980,7 @@
     if (!panelOptBoxes?.[id]) return;
     const willOpen = openOptBox !== id;
     closeOptionBoxes();
-    if (!willOpen) return;
+    if (!willOpen) { placePanel(); return; }
     openOptBox = id;
     panelOptBoxes[id].hidden = false;
     panelOptBtns[id]?.setAttribute('aria-expanded', 'true');
@@ -1913,6 +1990,7 @@
       panelCopy.textContent = 'Copiar diagnóstico';
       panelDiagText.textContent = diagnosticsText();
     }
+    placePanel();
   }
   function updatePrefsHint() {
     if (!panelPrefsHint || !panelPrefsFields) return;
@@ -1966,13 +2044,28 @@
     const res = await fetchDmmMediaInfo(panelMediaInput.value);
     renderMediaInfoRows(panelMediaOut, res);
   }
-  function placePanel() {
+  function placePanel(vp = viewportMetrics()) {
     if (!panelOpen() || !button) return;
-    // Posição pelo retângulo do botão: funciona com bottom em px ou calc().
+    // Ancora por top/left e limita altura ao espaço visível do visualViewport acima do botão.
     const rect = button.getBoundingClientRect();
-    const height = document.documentElement.clientHeight || window.innerHeight;
-    panel.style.left = `${Math.max(8, Math.round(rect.left))}px`;
-    panel.style.bottom = `${Math.max(8, Math.round(height - rect.top + 8))}px`;
+    const minTop = Math.round(vp.top + 8);
+    const aboveBottom = Math.round(rect.top - 8);
+    const rawAvail = aboveBottom - minTop;
+    const maxW = Math.max(200, Math.round(vp.width - 16));
+    const capH = vp.kbOpen ? rawAvail : Math.min(Math.round(vp.height * 0.76), rawAvail);
+    const maxH = Math.max(72, capH);
+    setStyle(panel, 'maxWidth', `${maxW}px`);
+    setStyle(panel, 'maxHeight', `${maxH}px`);
+    const panelW = panel.offsetWidth || Math.min(344, maxW);
+    const panelH = panel.offsetHeight || maxH;
+    const minLeft = Math.round(vp.left + 8);
+    const maxLeft = Math.max(minLeft, Math.round(vp.left + vp.width - panelW - 8));
+    const panelLeft = Math.round(Math.min(Math.max(minLeft, rect.left), maxLeft));
+    const panelTop = Math.round(Math.max(minTop, aboveBottom - panelH));
+    setStyle(panel, 'left', `${panelLeft}px`);
+    setStyle(panel, 'right', 'auto');
+    setStyle(panel, 'top', `${panelTop}px`);
+    setStyle(panel, 'bottom', 'auto');
   }
   function renderAccountBar() {
     if (!panelAccount) return;
@@ -2299,8 +2392,8 @@
     if (!panel) return;
     panel.hidden = false;
     button.setAttribute('aria-expanded', 'true');
-    placePanel();
     renderPanel();
+    updatePlacement();
     if (keyNow() && !blockedAuth) {
       void fetchAccountInfo();
       void fetchQueued();
@@ -2602,7 +2695,7 @@
       #tbwd-panel .tbwd-close:active { transform:scale(.98); }
       #tbwd-panel .tbwd-close:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       @media(hover:hover) { #tbwd-panel .tbwd-close:hover { color:#e5e7eb; background:#1f2937; } }
-      #tbwd-panel .tbwd-body { padding:10px 12px 12px; overflow-y:auto; }
+      #tbwd-panel .tbwd-body { padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
       #tbwd-panel .tbwd-tabs {
         display:grid; grid-template-columns:repeat(3, 1fr); gap:4px;
         padding:6px 10px; border-bottom:1px solid #374151; background:#0f172a;
@@ -2699,6 +2792,9 @@
       #tbwd-panel .tbwd-mi-input {
         flex:1 1 auto; min-width:0; padding:4px 7px; border:1px solid #374151; border-radius:5px;
         background:#030712; color:#f3f4f6; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
+      }
+      @media(hover:none) and (pointer:coarse) {
+        #tbwd-panel .tbwd-mi-input { font-size:16px; padding:6px 8px; }
       }
       #tbwd-panel .tbwd-mi-result { font-size:11px; color:#d1d5db; display:grid; gap:3px; padding-top:4px; border-top:1px solid #1f2937; }
       #tbwd-panel .tbwd-mi-result:empty { display:none; padding-top:0; border-top:0; }
@@ -4079,24 +4175,27 @@
   document.addEventListener('visibilitychange', () => {
     if (visible()) {
       renderControl();
+      queuePlacement();
       schedule(0);
       if (IS_DMM && fMode === 'torrents' && !autoMoreDone) autoClickShowMore();
     } else {
       clearTimeout(timer);
       clearTimeout(autoMoreTimer);
       autoMoreTimer = 0;
+      clearFocusTimers();
       // Não abre um ciclo. Apenas autoriza a conclusão daquele que já consultava.
       if (running && finishEligible && !pollInvalidated) {
         if (!finishUntil) finishUntil = Date.now() + FINISH_WINDOW;
       } else releasePolling(0, false);
     }
   });
-  window.addEventListener('pageshow', () => { renderControl(); schedule(0); });
+  window.addEventListener('pageshow', () => { renderControl(); queuePlacement(); schedule(0); });
   window.addEventListener('online', () => schedule(0));
   window.addEventListener('pagehide', () => {
     clearTimeout(timer);
     clearTimeout(autoMoreTimer);
     autoMoreTimer = 0;
+    clearFocusTimers();
     finishEligible = false; finishUntil = 0;
     releasePolling(0, false);
   });

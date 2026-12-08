@@ -32,7 +32,7 @@ Built specifically for **iOS Safari (wBlock)** and desktop userscript managers (
 - **Cross-Tab Coordination & Battery-Friendly Lifecycle**:
   Uses cooperative cross-tab leases so multiple open DMM/TorBox tabs never duplicate API requests or WebDAV refreshes. Runs only while the tab is visible (with a 60-second grace window to finish an already-started cycle when switching apps on iOS).
 - **Native DMM Dark UI**:
-  Renders a compact, non-intrusive circular floating control positioned cleanly above DMM's native `Refresh library` indicator.
+  Renders a compact, non-intrusive circular floating control positioned cleanly above DMM's native `Refresh library` indicator (or safely clear of TorBox's bottom dock), and dynamically tracks `window.visualViewport` (`height`, `width`, `offsetTop`/`offsetLeft`, `scroll`, and focus stabilization) so both the floating button and panel stay anchored and resized above the virtual keyboard on iOS Safari/mobile with anti-auto-zoom touch inputs and scroll containment (`overscroll-behavior: contain`).
 
 ---
 
