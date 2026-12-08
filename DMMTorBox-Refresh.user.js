@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.94
+// @version      0.95
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,14 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.95:
+ *   - Corrige colapso do painel #tbwd-panel quando o teclado virtual do iOS Safari desloca
+ *     visualViewport.offsetTop: placePanel() passa a usar as coordenadas de layout calculadas por
+ *     buttonLayout() quando vp.shifted está ativo, evitando misturar getBoundingClientRect()
+ *     (relativo ao visual viewport no WebKit) com visualViewport.offsetTop.
+ *   - Garante flex:0 0 auto no cabeçalho/abas e flex:1 1 auto; min-height:0 no corpo rolável, e
+ *     sincroniza botão e painel em setActiveTab()/toggleOptionBox() via updatePlacement().
  *
  * 0.94:
  *   - Reposicionamento dinâmico em tempo real pelo visualViewport: mantém botão flutuante e painel
@@ -201,7 +209,8 @@
  *     AvailabilityTokens/SearchControls/FloatingLibraryIndicator/UsenetResults/torbox/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
- *   - wBlock 3.2.3 (main d8b81ef; UserScript.swift e extension-src/userscript-injector.js).
+ *   - wBlock 4.0.0 (wblock-engine, validação estrita de @connect, UserScript.swift e
+ *     extension-src/userscript-injector.js).
  * Endpoints preservados; círculo independente no celular e acima do nativo visível.
  * HTTP 429 da API pausa torrents, Usenet e WebDL entre abas do userscript.
  * Contador: arquivos conhecidos; + indica arquivos ainda não enumerados.
@@ -210,7 +219,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.94';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.95';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -398,7 +407,7 @@
     const shifted = kbOpen || (layoutH - height) > 20 || offsetTop > 1 || offsetLeft > 1 || scale > 1.01;
     return { left: offsetLeft, top: offsetTop, width, height, layoutW, layoutH, shifted, kbOpen };
   }
-  function placement(vp = viewportMetrics()) {
+  function buttonLayout(vp = viewportMetrics()) {
     let baseLeft = IS_DMM ? 16 : 10;
     let anchorBottom = null;
     if (IS_DMM) {
@@ -424,11 +433,15 @@
     }
     if (!vp.shifted) {
       return {
-        left: `${Math.round(baseLeft)}px`,
-        right: 'auto',
-        top: 'auto',
-        bottom: anchorBottom !== null ? `${anchorBottom}px`
-          : IS_DMM ? '4px' : 'calc(110px + env(safe-area-inset-bottom, 0px))'
+        style: {
+          left: `${Math.round(baseLeft)}px`,
+          right: 'auto',
+          top: 'auto',
+          bottom: anchorBottom !== null ? `${anchorBottom}px`
+            : IS_DMM ? '4px' : 'calc(110px + env(safe-area-inset-bottom, 0px))'
+        },
+        top: null,
+        left: null
       };
     }
     // Com teclado virtual, zoom ou rolagem do visualViewport, ancora por top/left no espaço visual.
@@ -436,24 +449,29 @@
     const btnW = button?.offsetWidth || 36;
     const bottomGap = vp.kbOpen ? 8 : anchorBottom !== null ? anchorBottom : IS_DMM ? 4 : 110;
     const minTop = vp.top + 8;
-    const btnTop = Math.max(minTop, vp.top + vp.height - btnH - bottomGap);
+    const btnTop = Math.round(Math.max(minTop, vp.top + vp.height - btnH - bottomGap));
     const maxLeft = Math.max(vp.left + 8, vp.left + vp.width - btnW - 8);
-    const btnLeft = Math.min(Math.max(vp.left + 8, vp.left + baseLeft), maxLeft);
+    const btnLeft = Math.round(Math.min(Math.max(vp.left + 8, vp.left + baseLeft), maxLeft));
     return {
-      left: `${Math.round(btnLeft)}px`,
-      right: 'auto',
-      top: `${Math.round(btnTop)}px`,
-      bottom: 'auto'
+      style: {
+        left: `${btnLeft}px`,
+        right: 'auto',
+        top: `${btnTop}px`,
+        bottom: 'auto'
+      },
+      top: btnTop,
+      left: btnLeft
     };
   }
   function updatePlacement() {
     if (!button) return;
     const vp = viewportMetrics();
+    const btn = buttonLayout(vp);
     // Evita reescrever estilos e invalidar layout sem alteração real.
-    for (const [property, value] of Object.entries(placement(vp))) {
+    for (const [property, value] of Object.entries(btn.style)) {
       setStyle(button, property, value);
     }
-    placePanel(vp);
+    placePanel(vp, btn);
   }
 
   function queuePlacement() {
@@ -1966,7 +1984,7 @@
       p.hidden = id !== tab;
     }
     renderPanel();
-    placePanel();
+    updatePlacement();
   }
   function closeOptionBoxes() {
     openOptBox = '';
@@ -1980,7 +1998,7 @@
     if (!panelOptBoxes?.[id]) return;
     const willOpen = openOptBox !== id;
     closeOptionBoxes();
-    if (!willOpen) { placePanel(); return; }
+    if (!willOpen) { updatePlacement(); return; }
     openOptBox = id;
     panelOptBoxes[id].hidden = false;
     panelOptBtns[id]?.setAttribute('aria-expanded', 'true');
@@ -1990,7 +2008,7 @@
       panelCopy.textContent = 'Copiar diagnóstico';
       panelDiagText.textContent = diagnosticsText();
     }
-    placePanel();
+    updatePlacement();
   }
   function updatePrefsHint() {
     if (!panelPrefsHint || !panelPrefsFields) return;
@@ -2044,12 +2062,23 @@
     const res = await fetchDmmMediaInfo(panelMediaInput.value);
     renderMediaInfoRows(panelMediaOut, res);
   }
-  function placePanel(vp = viewportMetrics()) {
+  function placePanel(vp = viewportMetrics(), btn = null) {
     if (!panelOpen() || !button) return;
-    // Ancora por top/left e limita altura ao espaço visível do visualViewport acima do botão.
-    const rect = button.getBoundingClientRect();
+    // No WebKit iOS com teclado/offsetTop > 0, getBoundingClientRect() devolve coordenada do
+    // visual viewport em elementos fixed; usar buttonLayout() mantém o mesmo referencial de vp.
+    let anchorTop;
+    let anchorLeft;
+    if (vp.shifted) {
+      const layoutBtn = btn || buttonLayout(vp);
+      anchorTop = layoutBtn.top;
+      anchorLeft = layoutBtn.left;
+    } else {
+      const rect = button.getBoundingClientRect();
+      anchorTop = rect.top;
+      anchorLeft = rect.left;
+    }
     const minTop = Math.round(vp.top + 8);
-    const aboveBottom = Math.round(rect.top - 8);
+    const aboveBottom = Math.round(anchorTop - 8);
     const rawAvail = aboveBottom - minTop;
     const maxW = Math.max(200, Math.round(vp.width - 16));
     const capH = vp.kbOpen ? rawAvail : Math.min(Math.round(vp.height * 0.76), rawAvail);
@@ -2060,7 +2089,7 @@
     const panelH = panel.offsetHeight || maxH;
     const minLeft = Math.round(vp.left + 8);
     const maxLeft = Math.max(minLeft, Math.round(vp.left + vp.width - panelW - 8));
-    const panelLeft = Math.round(Math.min(Math.max(minLeft, rect.left), maxLeft));
+    const panelLeft = Math.round(Math.min(Math.max(minLeft, anchorLeft), maxLeft));
     const panelTop = Math.round(Math.max(minTop, aboveBottom - panelH));
     setStyle(panel, 'left', `${panelLeft}px`);
     setStyle(panel, 'right', 'auto');
@@ -2681,7 +2710,7 @@
       }
       #tbwd-panel[hidden] { display:none; }
       #tbwd-panel .tbwd-header {
-        display:flex; align-items:center; justify-content:space-between; gap:8px;
+        flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px;
         padding:10px 12px; border-bottom:1px solid #374151;
       }
       #tbwd-panel .tbwd-title { font-size:14px; font-weight:700; color:#fff; margin:0; }
@@ -2695,9 +2724,9 @@
       #tbwd-panel .tbwd-close:active { transform:scale(.98); }
       #tbwd-panel .tbwd-close:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       @media(hover:hover) { #tbwd-panel .tbwd-close:hover { color:#e5e7eb; background:#1f2937; } }
-      #tbwd-panel .tbwd-body { padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+      #tbwd-panel .tbwd-body { flex:1 1 auto; min-height:0; padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
       #tbwd-panel .tbwd-tabs {
-        display:grid; grid-template-columns:repeat(3, 1fr); gap:4px;
+        flex:0 0 auto; display:grid; grid-template-columns:repeat(3, 1fr); gap:4px;
         padding:6px 10px; border-bottom:1px solid #374151; background:#0f172a;
       }
       #tbwd-panel .tbwd-tab {
@@ -2829,7 +2858,7 @@
     button.id = 'tbwd-control';
     button.setAttribute('aria-haspopup', 'dialog');
     button.setAttribute('aria-expanded', 'false');
-    Object.assign(button.style, { position: 'fixed', ...placement() });
+    Object.assign(button.style, { position: 'fixed', ...buttonLayout().style });
     labelNode = document.createElement('span');
     labelNode.className = 'tbwd-label';
     labelNode.setAttribute('aria-hidden', 'true');
