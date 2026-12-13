@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.97
+// @version      0.98
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,19 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.98:
+ *   - Limpeza e otimização de código:
+ *     * Consolida chamadas GM_xmlhttpRequest em gmSend() (HTTP e Probe via Range) e extrai
+ *       fetchTorBoxPage() para eliminar duplicação entre listas unificadas e por tipo.
+ *     * Corrige ocultação da caixa .tbwd-mi-result[hidden] ao alternar o botão MI (regras
+ *       [hidden] consolidadas no CSS de #tbwd-panel).
+ *     * Adiciona cache em memória para preferências (prefsNow), nó âncora (#tbwd-control),
+ *       disponibilidade de tiers (tierAvailable) e listas de vídeos por item, reduzindo
+ *       leituras repetidas de storage, queries DOM e normalizações em toda a biblioteca.
+ *     * Otimiza renderControl(), renderPanel(), captureLiveItems(), autoClickShowMore() e
+ *       listeners globais (remove pageshow duplicado, usa passive listeners e ignora
+ *       eventos de scroll/ponterdown fora de um menu aberto).
  *
  * 0.97:
  *   - Limpeza de workarounds legados do DMM antigo:
@@ -241,7 +254,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.97';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.98';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -251,6 +264,10 @@
   const PAUSE = 'tb_webdav_v2_paused';
   const PREFS = 'tb_webdav_v2_prefs';
   const DEFAULT_PREFS = Object.freeze({ fmt: 'web', tier: '1', hdr: 'dv', tb: true, moreTarget: 3000 });
+  const VALID_TIERS = new Set(['1', '2', '3', '12', '123']);
+  const API_KEY_RE = /^[\x21-\x7e]+$/;
+  const DEAD_STATE_RE = /error|failed|cancel|expired|missingfiles|dead|deleted|removed/;
+  const USENET_PATH_RE = /\/usenet\/?$/;
   // Repositório público: nenhuma chave no código. A chave salva pelas versões
   // anteriores continua no armazenamento do wBlock e segue sendo usada.
   const KINDS = ['torrents', 'usenet', 'webdl'];
@@ -339,6 +356,8 @@
   let scopeName = '';
   let lastUiAt = 0;
   let anchor = null;
+  let anchorBtn = null;
+  let cachedPrefs = null;
   let anchorObserver = null;
   let layoutFrame = 0;
   let focusSettleA = 0;
@@ -434,7 +453,8 @@
     let anchorBottom = null;
     if (IS_DMM) {
       // No celular, o DMM oculta o indicador nativo. A posição base é independente.
-      const target = document.querySelector(ANCHOR_SELECTOR)?.closest('.fixed');
+      if (!anchorBtn?.isConnected) anchorBtn = document.querySelector(ANCHOR_SELECTOR);
+      const target = anchorBtn?.closest('.fixed') || null;
       if (target !== anchor) {
         anchorObserver?.disconnect();
         anchor = target || null;
@@ -557,9 +577,8 @@
       }).observe(document.body, { childList: true, subtree: true });
     }
     window.addEventListener('resize', queuePlacement);
-    window.addEventListener('pageshow', queuePlacement);
     window.visualViewport?.addEventListener('resize', queuePlacement);
-    window.visualViewport?.addEventListener('scroll', queuePlacement);
+    window.visualViewport?.addEventListener('scroll', queuePlacement, { passive: true });
     document.addEventListener('focusin', scheduleFocusPlacement, true);
     document.addEventListener('focusout', scheduleFocusPlacement, true);
     updatePlacement();
@@ -611,9 +630,11 @@
       labelNode.replaceChildren(text ? document.createTextNode(text) : icon(symbol));
       labelNode.dataset.label = label;
     }
-    button.dataset.state = mode;
-    button.dataset.digits = text.length > 3 ? 'many' : 'normal';
-    button.setAttribute('aria-label', `${SCRIPT_TITLE}: ${detail} Abrir controles.`);
+    const digits = text.length > 3 ? 'many' : 'normal';
+    const ariaLabel = `${SCRIPT_TITLE}: ${detail} Abrir controles.`;
+    if (button.dataset.state !== mode) button.dataset.state = mode;
+    if (button.dataset.digits !== digits) button.dataset.digits = digits;
+    if (button.getAttribute('aria-label') !== ariaLabel) button.setAttribute('aria-label', ariaLabel);
     // Sem title: evita também o balão nativo de tooltip.
     renderPanel();
   }
@@ -687,11 +708,10 @@
     const pool = nonSample.length ? nonSample : videos.length ? videos : files;
     return [...pool].sort((a, b) => baseName(a.name).localeCompare(baseName(b.name), undefined, { numeric: true, sensitivity: 'base' }));
   }
-  function pickVideoFile(files) {
-    const pool = videoFilesOf(files);
-    if (!pool.length) return null;
-    return pool.reduce((best, cur) => ((Number(cur.size) || 0) > (Number(best.size) || 0) ? cur : best), pool[0]);
-  }
+  const largestFile = list => list.length
+    ? list.reduce((best, cur) => ((Number(cur.size) || 0) > (Number(best.size) || 0) ? cur : best), list[0])
+    : null;
+  const pickVideoFile = files => largestFile(videoFilesOf(files));
   async function copyText(text) {
     try {
       if (typeof GM_setClipboard === 'function') { GM_setClipboard(text, 'text'); return true; }
@@ -1005,20 +1025,11 @@
     };
     let gmRes = null, gmFailed = false;
     try {
-      gmRes = await new Promise((resolve, reject) => {
-        let handle, settled = false;
-        const watchdog = setTimeout(() => {
-          settled = true; reject(error('Timeout probe'));
-          try { handle?.abort(); } catch { /* encerrada */ }
-        }, 20000);
-        const finish = fn => val => { if (!settled) { settled = true; clearTimeout(watchdog); fn(val); } };
-        handle = GM_xmlhttpRequest({
-          method: 'GET', url, headers, responseType: 'arraybuffer', anonymous: true, redirect: 'follow', timeout: 18000,
-          onload: finish(r => { recordResponse(url, r, 'Probe', true); resolve(r); }),
-          onerror: finish(() => reject(error('Erro probe'))),
-          ontimeout: finish(() => reject(error('Timeout probe'))),
-          onabort: finish(() => reject(error('Abort probe')))
-        });
+      gmRes = await gmSend({
+        method: 'GET', url, headers, responseType: 'arraybuffer', redirect: 'follow', timeout: 18000
+      }, 20000, {
+        label: 'Probe', binary: true,
+        error: 'Erro probe', timeout: 'Timeout probe', abort: 'Abort probe', start: 'Erro probe'
       });
     } catch {
       gmFailed = true;
@@ -1749,6 +1760,7 @@
     });
     return b;
   }
+  // --------------------------------------------------------------- Painel UI
   function buildPanel() {
     panel = document.createElement('div');
     panel.id = 'tbwd-panel';
@@ -1991,7 +2003,7 @@
     document.body.appendChild(panel);
     document.addEventListener('pointerdown', event => {
       if (panelOpen() && !panel.contains(event.target) && !button.contains(event.target)) closePanel();
-    }, true);
+    }, { capture: true, passive: true });
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && panelOpen()) { closePanel(); button.focus(); }
     });
@@ -2066,6 +2078,7 @@
       tb: panelPrefsFields.tb.checked,
       moreTarget: Number.isFinite(rawTarget) ? Math.round(rawTarget) : DEFAULT_PREFS.moreTarget
     });
+    cachedPrefs = next;
     GM_setValue(PREFS, next);
     syncPrefsUi();
     applyPrefsToPage(next);
@@ -2073,6 +2086,7 @@
   }
   function resetPrefsFromUi() {
     GM_deleteValue(PREFS);
+    cachedPrefs = null;
     const next = prefsNow();
     syncPrefsUi();
     applyPrefsToPage(next);
@@ -2183,7 +2197,7 @@
     }
     return btn;
   }
-  function renderReadyCard(item, allowNonReady = false) {
+  function renderReadyCard(item, allowNonReady = false, precomputedVideos = null) {
     const card = document.createElement('div');
     card.className = 'tbwd-item';
     const top = document.createElement('div');
@@ -2205,7 +2219,7 @@
     meta.textContent = metaParts.filter(Boolean).join(' • ');
     const btns = document.createElement('div');
     btns.className = 'tbwd-item-btns';
-    const videos = videoFilesOf(item.files);
+    const videos = precomputedVideos || videoFilesOf(item.files);
     const fileKey = `${item.kind}:${item.id}`;
     let filesBox = null;
     const renderFilesList = () => {
@@ -2248,7 +2262,7 @@
       );
     }
     const canDmm = IS_DMM && item.kind === 'torrents' && HASH40_RE.test(item.hash);
-    const mainVid = videos.length ? pickVideoFile(item.files) : null;
+    const mainVid = largestFile(videos);
     const canProbe = item.ready && !!mainVid && isProbeableContainer(mainVid.name);
     if (canDmm || canProbe) {
       btns.appendChild(buildItemMediaButton(item, card, canProbe));
@@ -2301,7 +2315,8 @@
       seen.add(key);
       const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
       const width = `${pct}%`;
-      const metaText = [`${pct}%`, formatSpeed(item.speed), formatEta(item.eta) ? `ETA ${formatEta(item.eta)}` : '', item.state]
+      const eta = formatEta(item.eta);
+      const metaText = [`${pct}%`, formatSpeed(item.speed), eta ? `ETA ${eta}` : '', item.state]
         .filter(Boolean).join(' • ');
       const st = item.state.toLowerCase();
       const btnSig = item.kind === 'torrents'
@@ -2401,7 +2416,7 @@
       const sig = `${item.name}|${item.size}|${item.airlocked ? 1 : 0}|${exp && exp.tone !== 'ok' ? exp.text : ''}|${videos.map(f => `${f.id}:${f.size}`).join(',')}`;
       let entry = readyCardMap.get(key);
       if (!entry || entry.sig !== sig) {
-        entry = { card: renderReadyCard(item, false), sig };
+        entry = { card: renderReadyCard(item, false, videos), sig };
         readyCardMap.set(key, entry);
       }
       desired.push(entry.card);
@@ -2422,18 +2437,20 @@
     const badgeCount = liveActive.length + queuedItems.length;
     const dlTabText = badgeCount > 0 ? `Downloads (${badgeCount})` : 'Downloads';
     if (panelTabBtns.downloads.textContent !== dlTabText) panelTabBtns.downloads.textContent = dlTabText;
-    renderAccountBar();
-    if (panelDetail.textContent !== detail) panelDetail.textContent = detail;
-    const primaryLabel = hasKey ? 'Verificar e atualizar' : 'Configurar API key';
-    if (panelPrimaryBtn.textContent !== primaryLabel) panelPrimaryBtn.textContent = primaryLabel;
-    const pauseLabel = paused() ? 'Retomar' : 'Pausar';
-    if (panelPause.textContent !== pauseLabel) panelPause.textContent = pauseLabel;
-    if (panelPause.hidden !== !hasKey) panelPause.hidden = !hasKey;
+    if (activeTab === 'downloads') {
+      renderAccountBar();
+      if (panelDetail.textContent !== detail) panelDetail.textContent = detail;
+      const primaryLabel = hasKey ? 'Verificar e atualizar' : 'Configurar API key';
+      if (panelPrimaryBtn.textContent !== primaryLabel) panelPrimaryBtn.textContent = primaryLabel;
+      const pauseLabel = paused() ? 'Retomar' : 'Pausar';
+      if (panelPause.textContent !== pauseLabel) panelPause.textContent = pauseLabel;
+      if (panelPause.hidden !== !hasKey) panelPause.hidden = !hasKey;
+      renderPanelSections();
+    }
     if (panelSearchBox.hidden !== !hasKey) panelSearchBox.hidden = !hasKey;
     if (panelSearchNoKey.hidden !== hasKey) panelSearchNoKey.hidden = hasKey;
     if (panelEventsBtn.hidden !== !hasKey) panelEventsBtn.hidden = !hasKey;
     if (!hasKey && openOptBox === 'events') closeOptionBoxes();
-    renderPanelSections();
     if (openOptBox === 'diag') {
       const diagTxt = diagnosticsText();
       if (panelDiagText.textContent !== diagTxt) panelDiagText.textContent = diagTxt;
@@ -2491,17 +2508,16 @@
 
   // ------------------------------------------------------------ Configuração
   function sanitizePrefs(raw) {
-    if (!raw || typeof raw !== 'object') return { ...DEFAULT_PREFS };
+    if (!raw || typeof raw !== 'object') return DEFAULT_PREFS;
     const fmt = raw.fmt === 'web' || raw.fmt === 'remux' ? raw.fmt : null;
-    const validTiers = ['1', '2', '3', '12', '123'];
-    const tier = fmt ? (validTiers.includes(String(raw.tier)) ? String(raw.tier) : DEFAULT_PREFS.tier) : null;
+    const tier = fmt ? (VALID_TIERS.has(String(raw.tier)) ? String(raw.tier) : DEFAULT_PREFS.tier) : null;
     const hdr = raw.hdr === 'dv' || raw.hdr === 'hdr10p' ? raw.hdr : null;
     const tb = typeof raw.tb === 'boolean' ? raw.tb : DEFAULT_PREFS.tb;
     const n = Number(raw.moreTarget);
     const moreTarget = Number.isFinite(n) ? Math.max(0, Math.min(10000, Math.round(n))) : DEFAULT_PREFS.moreTarget;
-    return { fmt, tier, hdr, tb, moreTarget };
+    return Object.freeze({ fmt, tier, hdr, tb, moreTarget });
   }
-  const prefsNow = () => sanitizePrefs(read(PREFS, null));
+  const prefsNow = () => cachedPrefs || (cachedPrefs = sanitizePrefs(read(PREFS, null)));
   function applyPrefsToPage(p) {
     if (!IS_DMM) return;
     sharedFilterState = { fmt: p.fmt, tier: effectiveTier(p.fmt, p.tier), hdr: p.hdr };
@@ -2595,7 +2611,7 @@
         parsed = parsed.value;
       }
       const candidate = typeof parsed === 'string' ? parsed.trim() : '';
-      return /^[\x21-\x7e]+$/.test(candidate) ? candidate : '';
+      return API_KEY_RE.test(candidate) ? candidate : '';
     } catch { return ''; }
   }
   function syncDmmApiKey(notifyChange = true) {
@@ -2611,7 +2627,7 @@
     const value = prompt('Cole sua API key do TorBox. Ela será salva pelo wBlock para este userscript. Não use a senha da sua conta.');
     if (value === null) return;
     const key = value.trim();
-    if (!key || !/^[\x21-\x7e]+$/.test(key)) {
+    if (!key || !API_KEY_RE.test(key)) {
       show(S.ATTENTION, 'Chave inválida: cole apenas a API key, sem espaços.');
       return;
     }
@@ -2730,7 +2746,6 @@
         text-align:left; box-shadow:0 25px 50px -12px rgb(0 0 0 / .25); z-index:${z};
         animation:tbwd-slide-up 180ms cubic-bezier(.34,1.56,.64,1);
       }
-      #tbwd-panel[hidden] { display:none; }
       #tbwd-panel .tbwd-header {
         flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px;
         padding:10px 12px; border-bottom:1px solid #374151;
@@ -2764,7 +2779,6 @@
       }
       #tbwd-panel .tbwd-tab:focus-visible { outline:2px solid #22d3ee; outline-offset:1px; }
       @media(hover:hover) { #tbwd-panel .tbwd-tab:not([aria-selected="true"]):hover { background:#1f2937; color:#e5e7eb; } }
-      #tbwd-panel .tbwd-tabpanel[hidden] { display:none; }
       #tbwd-panel .tbwd-detail {
         margin:0 0 8px; font-size:12px; color:#9ca3af; white-space:pre-wrap; overflow-wrap:anywhere;
       }
@@ -2791,7 +2805,6 @@
         #tbwd-panel .tbwd-action-primary:hover { background:rgb(21 94 117 / .5); border-color:#06b6d4; color:#a5f3fc; }
         #tbwd-panel .tbwd-action-danger:hover { background:rgb(153 27 27 / .5); border-color:#ef4444; color:#fecaca; }
       }
-      #tbwd-panel .tbwd-diag[hidden] { display:none; }
       #tbwd-panel .tbwd-diag pre {
         margin:10px 0 6px; padding:8px; border:1px solid #374151; border-radius:6px;
         background:#030712; color:#d1d5db; white-space:pre-wrap; overflow-wrap:anywhere;
@@ -2799,7 +2812,6 @@
         user-select:text; -webkit-user-select:text;
       }
       #tbwd-panel .tbwd-account { display:flex; flex-wrap:wrap; gap:5px; margin:0 0 8px; }
-      #tbwd-panel .tbwd-account[hidden] { display:none; }
       #tbwd-panel .tbwd-pill {
         padding:2px 7px; border-radius:9999px; font-size:11px; font-weight:600; border:1px solid #374151;
         background:#1f2937; color:#d1d5db;
@@ -2809,7 +2821,6 @@
       #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .45); background:rgb(113 63 18 / .35); color:#fde047; }
       #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .35); color:#fca5a5; }
       #tbwd-panel .tbwd-sec { margin:0 0 10px; display:grid; gap:6px; }
-      #tbwd-panel .tbwd-sec[hidden] { display:none; }
       #tbwd-panel .tbwd-sec-list { display:grid; gap:6px; }
       #tbwd-panel .tbwd-sec-title { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
       #tbwd-panel .tbwd-item {
@@ -2838,7 +2849,6 @@
       #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .4); background:rgb(127 29 29 / .3); color:#fca5a5; }
       #tbwd-panel .tbwd-mi-box { margin:10px 0 0; padding:8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:6px; }
       #tbwd-panel .tbwd-opt-panel { margin-top:0; }
-      #tbwd-panel .tbwd-mi-box[hidden] { display:none; }
       #tbwd-panel .tbwd-mi-form { display:flex; gap:5px; }
       #tbwd-panel .tbwd-mi-input {
         flex:1 1 auto; min-width:0; padding:4px 7px; border:1px solid #374151; border-radius:5px;
@@ -2852,19 +2862,14 @@
       #tbwd-panel .tbwd-mi-row { overflow-wrap:anywhere; }
       #tbwd-panel .tbwd-mi-pt { color:#86efac; }
       #tbwd-panel .tbwd-mi-msg { color:#9ca3af; }
-      #tbwd-panel .tbwd-mi-msg[hidden] { display:none; }
       #tbwd-panel .tbwd-infuse-bar { display:flex; align-items:center; gap:5px; padding-top:4px; border-top:1px solid #1f2937; }
       #tbwd-panel .tbwd-infuse-link {
         flex:1 1 auto; text-decoration:none; text-align:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       }
       #tbwd-panel .tbwd-search-box { margin:0 0 10px; display:grid; gap:6px; }
-      #tbwd-panel .tbwd-search-box[hidden],
-      #tbwd-panel .tbwd-action[hidden],
-      #tbwd-panel .tbwd-files[hidden],
-      #tbwd-panel .tbwd-pref-hint[hidden] { display:none; }
       #tbwd-panel .tbwd-pref-hint { font-size:11px; color:#fde047; line-height:1.3; }
-      #tbwd-panel .tbwd-search-out:empty { display:none; }
       #tbwd-panel .tbwd-search-out { display:grid; gap:6px; }
+      #tbwd-panel .tbwd-search-out:empty { display:none; }
       #tbwd-panel .tbwd-files { display:grid; gap:4px; padding-top:5px; border-top:1px solid #1f2937; }
       #tbwd-panel .tbwd-file-row { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:11px; }
       #tbwd-panel .tbwd-file-name { color:#d1d5db; overflow-wrap:anywhere; flex:1 1 auto; }
@@ -2875,6 +2880,7 @@
       #tbwd-panel .tbwd-ev-meta { display:inline-flex; align-items:center; gap:4px; color:#9ca3af; font-size:10px; flex:0 0 auto; }
       #tbwd-panel .tbwd-pref-row { display:grid; grid-template-columns:110px 1fr; align-items:center; gap:6px; font-size:11px; color:#d1d5db; }
       #tbwd-panel .tbwd-pref-check { display:flex; align-items:center; gap:6px; font-size:12px; color:#d1d5db; cursor:pointer; }
+      #tbwd-panel[hidden], #tbwd-panel [hidden] { display:none; }
     `;
     (document.head || document.documentElement).appendChild(style);
     button.id = 'tbwd-control';
@@ -2904,43 +2910,49 @@
     const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
     return Number.isFinite(ms) ? Math.max(1000, ms) : fallback;
   }
-  function request(url, authorization, opts = {}) {
-    // URLs fixas da API do TorBox / WebDAV; nenhuma chave vai para logs ou mensagens.
+  function gmSend(gmOpts, watchdogMs, msgs = {}) {
     return new Promise((resolve, reject) => {
       let handle;
       let settled = false;
       const watchdog = setTimeout(() => {
         settled = true;
-        reject(error('Tempo limite de conexão.'));
+        reject(error(msgs.timeout || 'Tempo limite de conexão.'));
         try { handle?.abort(); } catch { /* já encerrada */ }
-      }, 35000);
+      }, watchdogMs);
       const finish = fn => value => {
         if (settled) return;
         settled = true; clearTimeout(watchdog); fn(value);
       };
-      const headers = { Authorization: authorization, 'Cache-Control': 'no-cache', ...opts.headers };
-      let data;
-      if (opts.body !== undefined) {
-        headers['Content-Type'] = 'application/json';
-        data = JSON.stringify(opts.body);
-      }
       try {
         handle = GM_xmlhttpRequest({
-          method: opts.method || 'GET', url, data, timeout: 30000, anonymous: true,
-          // "redirect" é extensão do Tampermonkey; gerenciadores que a ignoram
-          // seguem o redirecionamento. Nesse caso valem finalUrl e validWebDAV.
-          redirect: opts.redirect || (url === DAV ? 'follow' : 'error'),
-          headers,
-          onload: finish(res => { recordResponse(url, res); resolve(res); }),
-          onerror: finish(() => reject(error('Falha de conexão.'))),
-          ontimeout: finish(() => reject(error('Tempo limite de conexão.'))),
-          onabort: finish(() => reject(error('Conexão interrompida.')))
+          anonymous: true,
+          ...gmOpts,
+          onload: finish(res => { recordResponse(gmOpts.url, res, msgs.label || '', !!msgs.binary); resolve(res); }),
+          onerror: finish(() => reject(error(msgs.error || 'Falha de conexão.'))),
+          ontimeout: finish(() => reject(error(msgs.timeout || 'Tempo limite de conexão.'))),
+          onabort: finish(() => reject(error(msgs.abort || 'Conexão interrompida.')))
         });
       } catch {
         clearTimeout(watchdog);
-        reject(error('O wBlock não conseguiu iniciar a requisição.'));
+        reject(error(msgs.start || 'O wBlock não conseguiu iniciar a requisição.'));
       }
     });
+  }
+  function request(url, authorization, opts = {}) {
+    // URLs fixas da API do TorBox / WebDAV; nenhuma chave vai para logs ou mensagens.
+    const headers = { Authorization: authorization, 'Cache-Control': 'no-cache', ...opts.headers };
+    let data;
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      data = JSON.stringify(opts.body);
+    }
+    return gmSend({
+      method: opts.method || 'GET', url, data, timeout: 30000,
+      // "redirect" é extensão do Tampermonkey; gerenciadores que a ignoram
+      // seguem o redirecionamento. Nesse caso valem finalUrl e validWebDAV.
+      redirect: opts.redirect || (url === DAV ? 'follow' : 'error'),
+      headers
+    }, 35000);
   }
   function explicitAuthError(res) {
     // Só códigos estruturados: texto de páginas de bloqueio não prova chave inválida.
@@ -2976,30 +2988,39 @@
   }
 
   // ----------------------------------------------------------- Listas TorBox
+  async function fetchTorBoxPage(url, key, rev, allowFallback = false) {
+    checkActive(key, rev);
+    const wait = apiPauseRemaining(key);
+    if (wait > 0) throw Object.assign(error('TorBox: aguardando o limite compartilhado da API.', false, wait), { rateLimited: true });
+    const res = await request(url, `Bearer ${key}`);
+    checkCurrent(key, rev);
+    if (allowFallback && (res.status === 404 || res.status === 410)) {
+      throw Object.assign(error('Endpoint unificado indisponível.'), { fallback: true });
+    }
+    try { checkHttp(res, 'TorBox'); }
+    catch (e) {
+      // Publica o 429 ao recebê-lo, antes de outra página ou aba iniciar consultas.
+      if (e.rateLimited) rememberApiPause(key, rev, e.wait);
+      throw e;
+    }
+    let body;
+    try { body = JSON.parse(res.responseText); } catch { throw error('TorBox: resposta inválida.'); }
+    if (body?.success !== true || !Array.isArray(body.data)) {
+      const auth = /AUTH|INVALID_API_KEY|UNAUTHORIZED|BAD_TOKEN|PLAN_RESTRICTED_FEATURE|UPGRADE_REQUIRED/i.test(String(body?.error || ''));
+      throw error('TorBox: a API não confirmou uma lista válida.', auth);
+    }
+    return body.data;
+  }
   async function listUnified(key, rev) {
     const all = new Map();
     const byKind = { torrents: [], usenet: [], webdl: [] };
     for (let page = 0; page < 100; page++) {
-      checkActive(key, rev);
-      const wait = apiPauseRemaining(key);
-      if (wait > 0) throw Object.assign(error('TorBox: aguardando o limite compartilhado da API.', false, wait), { rateLimited: true });
-      const url = `${API}/downloads/mylist?bypass_cache=true&files=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`;
-      const res = await request(url, `Bearer ${key}`);
-      checkCurrent(key, rev);
-      if (res.status === 404 || res.status === 410) throw Object.assign(error('Endpoint unificado indisponível.'), { fallback: true });
-      try { checkHttp(res, 'TorBox'); }
-      catch (e) {
-        if (e.rateLimited) rememberApiPause(key, rev, e.wait);
-        throw e;
-      }
-      let body;
-      try { body = JSON.parse(res.responseText); } catch { throw error('TorBox: resposta inválida.'); }
-      if (body?.success !== true || !Array.isArray(body.data)) {
-        const auth = /AUTH|INVALID_API_KEY|UNAUTHORIZED|BAD_TOKEN|PLAN_RESTRICTED_FEATURE|UPGRADE_REQUIRED/i.test(String(body?.error || ''));
-        throw error('TorBox: a API não confirmou uma lista válida.', auth);
-      }
+      const items = await fetchTorBoxPage(
+        `${API}/downloads/mylist?bypass_cache=true&files=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
+        key, rev, true
+      );
       let added = 0;
-      for (const item of body.data) {
+      for (const item of items) {
         if (item?.id === undefined || item.id === null) throw error('TorBox: item sem identificador.');
         const kind = KIND_FROM_TYPE[item.download_type];
         if (!kind) continue;
@@ -3007,7 +3028,7 @@
         if (!all.has(composite)) added++;
         all.set(composite, { kind, item });
       }
-      if (body.data.length < PAGE_SIZE) {
+      if (items.length < PAGE_SIZE) {
         for (const entry of all.values()) byKind[entry.kind].push(entry.item);
         return byKind;
       }
@@ -3018,31 +3039,17 @@
   async function list(kind, key, rev) {
     const all = new Map();
     for (let page = 0; page < 100; page++) {
-      checkActive(key, rev);
-      const wait = apiPauseRemaining(key);
-      if (wait > 0) throw Object.assign(error('TorBox: aguardando o limite compartilhado da API.', false, wait), { rateLimited: true });
-      const url = `${API}/${kind}/mylist?bypass_cache=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`;
-      const res = await request(url, `Bearer ${key}`);
-      checkCurrent(key, rev);
-      try { checkHttp(res, 'TorBox'); }
-      catch (e) {
-        // Publica o 429 ao recebê-lo, antes de outra página ou aba iniciar consultas.
-        if (e.rateLimited) rememberApiPause(key, rev, e.wait);
-        throw e;
-      }
-      let body;
-      try { body = JSON.parse(res.responseText); } catch { throw error('TorBox: resposta inválida.'); }
-      if (body?.success !== true || !Array.isArray(body.data)) {
-        const auth = /AUTH|INVALID_API_KEY|UNAUTHORIZED|BAD_TOKEN|PLAN_RESTRICTED_FEATURE|UPGRADE_REQUIRED/i.test(String(body?.error || ''));
-        throw error('TorBox: a API não confirmou uma lista válida.', auth);
-      }
+      const items = await fetchTorBoxPage(
+        `${API}/${kind}/mylist?bypass_cache=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
+        key, rev, false
+      );
       let added = 0;
-      for (const item of body.data) {
+      for (const item of items) {
         if (item?.id === undefined || item.id === null) throw error('TorBox: item sem identificador.');
         if (!all.has(String(item.id))) added++;
         all.set(String(item.id), item);
       }
-      if (body.data.length < PAGE_SIZE) return [...all.values()];
+      if (items.length < PAGE_SIZE) return [...all.values()];
       if (!added) throw error('TorBox: paginação repetida; acompanhamento preservado.');
     }
     throw error('TorBox: lista grande demais para uma verificação completa.');
@@ -3078,8 +3085,8 @@
     };
   }
   function captureLiveItems(byKind) {
-    const activeList = [];
-    const readyList = [];
+    const activeEntries = [];
+    const readyEntries = [];
     let slots = 0;
     for (const kind of KINDS) {
       const items = byKind[kind];
@@ -3088,32 +3095,32 @@
         if (item.active === true) slots++;
         const isReady = ready(item);
         const st = String(item.download_state || '').toLowerCase();
-        const isDead = /error|failed|cancel|expired|missingfiles|dead|deleted|removed/.test(st);
-        if (isReady) readyList.push(normalizeDownloadItem(item, kind, true));
+        const isDead = DEAD_STATE_RE.test(st);
+        const createdAt = String(item.created_at || '');
+        if (isReady) readyEntries.push({ item, kind, createdAt });
         if (!isDead && (item.active === true || (!isReady && item.download_finished !== true && item.active !== false))) {
-          activeList.push(normalizeDownloadItem(item, kind, false));
+          activeEntries.push({ item, kind, createdAt });
         }
       }
     }
-    const byNewest = (a, b) => b.created_at.localeCompare(a.created_at) || Number(b.id) - Number(a.id);
-    activeList.sort(byNewest);
-    readyList.sort(byNewest);
+    const byNewest = (a, b) => b.createdAt.localeCompare(a.createdAt) || Number(b.item.id) - Number(a.item.id);
+    activeEntries.sort(byNewest);
+    readyEntries.sort(byNewest);
     liveActiveSlots = slots;
-    liveActive = activeList.slice(0, 8);
-    liveReady = readyList.slice(0, 5);
+    liveActive = activeEntries.slice(0, 8).map(e => normalizeDownloadItem(e.item, e.kind, false));
+    liveReady = readyEntries.slice(0, 5).map(e => normalizeDownloadItem(e.item, e.kind, true));
   }
   async function identity(item, kind, key, rev) {
     // Compara os campos exatos antes de ordenar/calcular SHA novamente.
-    // 2.4.0: cached_at saiu do digest, pois pode mudar sem arquivo novo. A troca
-    // de formato causa um único refresh extra na primeira verificação.
+    // cached_at não entra no digest, pois pode mudar sem arquivo novo.
     const files = item.files.map(f => [String(f.id), f.size, f.name]);
     const values = [String(item.id), item.hash || '', item.created_at || '', files];
     const source = JSON.stringify(values);
     const cache = identityCache[kind];
     const previous = cache.get(String(item.id));
     if (previous?.source === source) return previous.digest;
-    files.sort((a, b) => a[0].localeCompare(b[0]));
-    const bytes = await crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode(JSON.stringify(values)));
+    const payload = files.length > 1 ? (files.sort((a, b) => a[0].localeCompare(b[0])), JSON.stringify(values)) : source;
+    const bytes = await crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode(payload));
     checkCurrent(key, rev);
     const digest = toHex(bytes);
     if (previous) { cacheBytes[kind] -= previous.source.length * 2; cache.delete(String(item.id)); }
@@ -3136,7 +3143,7 @@
     for (const item of items) {
       if (ready(item) || item.download_finished === true || item.active === false) continue;
       const state = String(item.download_state || '').toLowerCase();
-      if (/error|failed|cancel|expired|missingfiles|dead|deleted|removed/.test(state)) continue;
+      if (DEAD_STATE_RE.test(state)) continue;
       const count = Array.isArray(item.files) ? item.files.length : 0;
       const id = String(item.id); pendingIds.add(id);
       const signature = JSON.stringify([state, item.progress, item.downloaded, item.download_present, count]);
@@ -3469,7 +3476,7 @@
     const partial = ctx.unavailable.size > 0;
     const partialDetail = partial
       ? ` Consulta temporariamente indisponível: ${[...ctx.unavailable].join(', ')}. Novas tentativas serão automáticas.` : '';
-    // Só declara sucesso total depois que ambas as consultas terminam.
+    // Só declara sucesso total depois que todas as consultas terminam.
     const inFlight = ctx.completed.size < KINDS.length;
     const label = !Object.keys(ctx.current).length && !inFlight ? S.API_DOWN
       : partial ? S.PARTIAL : inFlight ? S.CHECKING
@@ -3634,6 +3641,7 @@
   let autoMoreToastless = false;
   let autoMoreTimer = 0;
   const tierTokenCache = new Map();
+  const tierAvailableCache = new Map();
   let fMode = null;     // 'torrents' | 'usenet' | null
   let fHost = null;
   let fWrapper = null;  // apenas na aba Usenet
@@ -3643,7 +3651,6 @@
   let fMenuFor = null;
   let fFrame = 0;
   let dmmFilterQueue = null;
-  let filtersInitialized = false;
   const isShowRoute = () => /^\/show\//.test(window.location.pathname);
   function tierNames(fmt, tier, show) {
     const names = new Set();
@@ -3652,9 +3659,12 @@
   }
   // Oculta tiers inexistentes (ex.: Remux Tier 3 no Sonarr) e combinações repetidas.
   function tierAvailable(fmt, tier, show) {
+    const key = `${fmt}:${tier}:${show ? 1 : 0}`;
+    if (tierAvailableCache.has(key)) return tierAvailableCache.get(key);
     const size = tierNames(fmt, tier, show).size;
-    if (!size) return false;
-    return tier.length === 1 || size > tierNames(fmt, tier.slice(0, -1), show).size;
+    const avail = size > 0 && (tier.length === 1 || size > tierNames(fmt, tier.slice(0, -1), show).size);
+    tierAvailableCache.set(key, avail);
+    return avail;
   }
   function effectiveTier(fmt, tier, show = isShowRoute()) {
     if (!fmt || !tier) return null;
@@ -3672,7 +3682,7 @@
   let syncingQuery = false;
   let usenetMatchKey = '';
   let usenetMatchers = [];
-  const mediaKey = () => window.location.pathname.replace(/\/usenet\/?$/, '').toLowerCase();
+  const mediaKey = () => window.location.pathname.replace(USENET_PATH_RE, '').toLowerCase();
 
   function tierToken(fmt, tier, show) {
     // O lookup de grupo exige hífen antes do nome, com espaços opcionais ("- HONE)"): evita falsos positivos com
@@ -3724,7 +3734,7 @@
     return terms;
   }
   const queryInput = () => document.getElementById('query');
-  const queryTerms = () => String(queryInput()?.value || '').split(/\s+/).filter(Boolean);
+  const queryTerms = (input = queryInput()) => String(input?.value || '').split(/\s+/).filter(Boolean);
   function setQueryValue(next) {
     const input = queryInput();
     if (!input) return;
@@ -3738,7 +3748,6 @@
       syncingQuery = false;
     }
   }
-  const readFilterState = () => sharedFilterState;
   function commitFilter(next) {
     sharedFilterState = next;
     if (fMode === 'torrents') {
@@ -3771,7 +3780,7 @@
         const hide = matchers.length > 0 && !matchers.every(m => m.test(title));
         if (hide) {
           if (row.style.display !== 'none') row.style.display = 'none';
-          row.dataset.tbwdHidden = '1';
+          if (row.dataset.tbwdHidden !== '1') row.dataset.tbwdHidden = '1';
         } else if (row.dataset.tbwdHidden) {
           row.style.display = '';
           delete row.dataset.tbwdHidden;
@@ -3806,7 +3815,7 @@
       document.body.appendChild(fMenu);
     }
     closeFilterMenu();
-    const state = readFilterState();
+    const state = sharedFilterState;
     const items = [];
     const item = (text, checked, handler) => {
       const b = document.createElement('button');
@@ -3824,11 +3833,11 @@
       if (!tierAvailable(fmt, tier, isShowRoute())) continue;
       const active = state.fmt === fmt && state.tier === tier;
       item(TIER_LABEL[tier], active, () => {
-        const now = readFilterState();
+        const now = sharedFilterState;
         commitFilter(active ? { fmt: null, tier: null, hdr: now.hdr } : { fmt, tier, hdr: now.hdr });
       });
     }
-    if (state.fmt === fmt) item('Limpar filtro', false, () => commitFilter({ fmt: null, tier: null, hdr: readFilterState().hdr }));
+    if (state.fmt === fmt) item('Limpar filtro', false, () => commitFilter({ fmt: null, tier: null, hdr: sharedFilterState.hdr }));
     fMenu.replaceChildren(...items);
     fMenu.hidden = false;
     fMenuFor = fmt;
@@ -3862,11 +3871,11 @@
       web: makeFilterChip('web', 'Filtrar WEB-DL pelos tiers do TRaSH Guides', chip => openFilterMenu('web', chip), true),
       remux: makeFilterChip('remux', 'Filtrar Remux pelos tiers do TRaSH Guides', chip => openFilterMenu('remux', chip), true),
       dv: makeFilterChip('dv', 'Filtrar Dolby Vision (DV, DoVi, Dolby Vision)', () => {
-        const now = readFilterState();
+        const now = sharedFilterState;
         commitFilter({ ...now, hdr: now.hdr === 'dv' ? null : 'dv' });
       }, false),
       hdr10p: makeFilterChip('hdr10p', 'Filtrar HDR10+ (HDR10+, HDR10Plus, HDR10.Plus, HDR10p)', () => {
-        const now = readFilterState();
+        const now = sharedFilterState;
         commitFilter({ ...now, hdr: now.hdr === 'hdr10p' ? null : 'hdr10p' });
       }, false)
     };
@@ -3877,7 +3886,7 @@
   }
   function renderFilterChips() {
     if (!fGroup?.isConnected) return;
-    const state = readFilterState();
+    const state = sharedFilterState;
     const apply = (chip, active, text) => {
       const pressed = active ? 'true' : 'false';
       if (chip.getAttribute('aria-pressed') !== pressed) chip.setAttribute('aria-pressed', pressed);
@@ -3896,10 +3905,10 @@
     const group = fMode === 'torrents' ? nativeTbChip()?.parentElement : null;
     if (group && fGroup.nextElementSibling !== group) fHost.insertBefore(group, fGroup.nextSibling);
   }
-  function findTokenBar() {
+  function findTokenBar(input = queryInput()) {
     // Barra de chips em SearchControls (último .overflow-x-auto do contêiner logo abaixo do #query;
     // em séries/animes o primeiro .overflow-x-auto é a navegação de episódios).
-    const next = queryInput()?.parentElement?.nextElementSibling;
+    const next = input?.parentElement?.nextElementSibling;
     if (!next) return null;
     const bars = next.querySelectorAll(':scope > .overflow-x-auto');
     return bars.length ? bars[bars.length - 1] : null;
@@ -3933,6 +3942,11 @@
     }
     return false;
   }
+  function scheduleAutoMore(ms) {
+    if (!autoMoreTimer) {
+      autoMoreTimer = setTimeout(() => { autoMoreTimer = 0; autoClickShowMore(); }, ms);
+    }
+  }
   function autoClickShowMore() {
     if (autoMoreDone || fMode !== 'torrents' || !visible()) return;
     const target = prefsNow().moreTarget;
@@ -3957,6 +3971,7 @@
       autoMoreDone = true;
       return;
     }
+    if (autoMoreTimer && Date.now() < autoMoreNextAt) return;
     const btn = findShowMoreButton();
     const loading = !!document.querySelector('[data-testid="search-source-progress"]');
     if (!btn) {
@@ -3974,12 +3989,7 @@
       if (!autoMoreSeenBtnAt) autoMoreSeenBtnAt = Date.now();
       const graceLeft = autoMoreSeenBtnAt + AUTO_MORE_TOAST_GRACE - Date.now();
       if (graceLeft > 0) {
-        if (!autoMoreTimer) {
-          autoMoreTimer = setTimeout(() => {
-            autoMoreTimer = 0;
-            autoClickShowMore();
-          }, graceLeft);
-        }
+        scheduleAutoMore(graceLeft);
         return;
       }
       autoMoreToastless = true;
@@ -4002,12 +4012,7 @@
     }
     const wait = autoMoreNextAt - Date.now();
     if (wait > 0) {
-      if (!autoMoreTimer) {
-        autoMoreTimer = setTimeout(() => {
-          autoMoreTimer = 0;
-          autoClickShowMore();
-        }, wait);
-      }
+      scheduleAutoMore(wait);
       return;
     }
     clearTimeout(autoMoreTimer);
@@ -4026,11 +4031,12 @@
   }
   function ensureFilterBar() {
     if (!IS_DMM) return;
-    let mode = null, host = null, before = null;
+    let mode = null, host = null, before = null, qInput = null;
     if (FILTER_ROUTE.test(window.location.pathname)) {
-      const bar = findTokenBar();
+      qInput = queryInput();
+      const bar = findTokenBar(qInput);
       if (bar) { mode = 'torrents'; host = bar; }
-      else if (/\/usenet\/?$/.test(window.location.pathname)) {
+      else if (USENET_PATH_RE.test(window.location.pathname)) {
         const section = document.querySelector('h2 > button[aria-expanded]')?.parentElement?.parentElement;
         if (section?.parentElement) { mode = 'usenet'; host = section.parentElement; before = section; }
       }
@@ -4062,11 +4068,11 @@
     if (normTier !== sharedFilterState.tier) {
       sharedFilterState = { ...sharedFilterState, tier: normTier };
     }
-    const input = mode === 'torrents' ? queryInput() : null;
+    const input = mode === 'torrents' ? qInput : null;
     if (input) {
       // Sincroniza #query recém-montado com sharedFilterState e, quando TorBox está ativo, já
       // aplica is:tb na mesma escrita (garantindo que o botão TB ✓ apareça mesmo com contagem 0).
-      const terms = queryTerms();
+      const terms = queryTerms(input);
       const qState = stateFromTerms(terms);
       const needsFilterSync = qState.fmt !== sharedFilterState.fmt ||
         qState.tier !== sharedFilterState.tier || qState.hdr !== sharedFilterState.hdr;
@@ -4097,8 +4103,7 @@
     if (mode === 'usenet') applyUsenetFilter();
   }
   function initDmmFilters() {
-    if (!IS_DMM || !document.body || filtersInitialized) return;
-    filtersInitialized = true;
+    if (!IS_DMM || !document.body) return;
     const style = document.createElement('style');
     style.textContent = `
       .tbwd-chip {
@@ -4177,9 +4182,11 @@
     document.addEventListener('pointerdown', event => {
       if (fMenu && !fMenu.hidden && !fMenu.contains(event.target) &&
           !fChips?.web.contains(event.target) && !fChips?.remux.contains(event.target)) closeFilterMenu();
-    }, true);
+    }, { capture: true, passive: true });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') closeFilterMenu(); });
-    document.addEventListener('scroll', event => { if (!fMenu?.contains(event.target)) closeFilterMenu(); }, true);
+    document.addEventListener('scroll', event => {
+      if (fMenu && !fMenu.hidden && !fMenu.contains(event.target)) closeFilterMenu();
+    }, { capture: true, passive: true });
     window.addEventListener('resize', closeFilterMenu);
     queue();
   }
@@ -4198,7 +4205,7 @@
     // O wBlock mantém o snapshot GM sincronizado entre as abas do userscript.
     GM_addValueChangeListener(STATE, (_name, _old, _new, remote) => { if (remote) schedule(); });
     GM_addValueChangeListener(PREFS, (_name, _old, _new, remote) => {
-      if (remote) { syncPrefsUi(); applyPrefsToPage(prefsNow()); }
+      if (remote) { cachedPrefs = null; syncPrefsUi(); applyPrefsToPage(prefsNow()); }
     });
   }
   if (IS_DMM) {
@@ -4207,7 +4214,6 @@
       if (!event?.key || event.key === DMM_KEY) syncDmmApiKey(true);
     });
     window.addEventListener('local-storage', () => syncDmmApiKey(true));
-    initDmmFilters();
   }
   document.addEventListener('visibilitychange', () => {
     if (visible()) {
