@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.95
+// @version      0.96
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,19 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.96:
+ *   - Alinhamento completo ao DMM atual (12/12/2026, commit aab44f6, Tailwind v4.3.3):
+ *     * Restaura a paginação automática ("Show More Results") no celular (<= 639 px), onde o DMM
+ *       passou a suprimir o toast de contagem (showSearchCounts() = false), com fallback por páginas
+ *       após janela de graça de 350 ms e leitura do contador na tela (title="Cached / matching results").
+ *     * Atualiza os chips de filtro para o novo padrão visual do DMM (<button type="button">,
+ *       min-h-8, rounded-md, alinhamento e feedback tátil), corrigindo herança de classes nativas.
+ *     * Corrige detecção, posicionamento e ativação imediata do chip nativo TB ✓ (agora <button>
+ *       e oculto pelo DMM quando inativo com contagem 0), eliminando o atraso de 120 ms.
+ *     * Corrige detecção do novo botão Reset (agora <button title="Reset search"> sem #reset).
+ *     * Atualiza isDmmTorBoxAction() para os novos botões TorBox · Cache only, TorBox · May fetch,
+ *       TorBox NZB · may fetch e TB if cached.
  *
  * 0.95:
  *   - Corrige colapso do painel #tbwd-panel quando o teclado virtual do iOS Safari desloca
@@ -204,9 +217,9 @@
  *   - Renomeado para DMM X TorBox Auto Refresh, sincronização automática da API key do DMM
  *     (localStorage['tb:apiKey'], incluindo troca de conta) e feedback visual no botão NZB.
  *
- * Revalidado em 04/12/2026:
- *   - DMM v4.0.1 (commit b083fe4; react-hot-toast 2.6.1 [data-rht-toaster];
- *     AvailabilityTokens/SearchControls/FloatingLibraryIndicator/UsenetResults/torbox/mediainfo).
+ * Revalidado em 13/12/2026:
+ *   - DMM v4.0.1 (main aab44f6; Tailwind v4.3.3; react-hot-toast 2.5+/2.6 [data-rht-toaster];
+ *     AvailabilityTokens/SearchControls/SearchTokens/CacheAction/FloatingLibraryIndicator/UsenetResults/toastOptions/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
  *   - wBlock 4.0.0 (wblock-engine, validação estrita de @connect, UserScript.swift e
@@ -219,7 +232,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.95';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.96';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -2490,7 +2503,7 @@
       if (sharedTb) nextTerms.push('is:tb');
       setQueryValue(nextTerms.join(' '));
       if (p.moreTarget <= 0) { resetAutoMore(); autoMoreDone = true; }
-      else if (autoMoreDone && autoMoreBaseCount >= 0 && autoMoreBaseCount <= p.moreTarget) {
+      else if (autoMoreDone && (autoMoreBaseCount < 0 ? !!findShowMoreButton() : autoMoreBaseCount <= p.moreTarget)) {
         autoMoreDone = false;
         autoClickShowMore();
       }
@@ -2520,11 +2533,11 @@
   }
   function isDmmTorBoxAction(target) {
     const btn = target?.closest?.('button');
-    if (!btn || btn.disabled) return false;
+    if (!btn || btn.disabled || btn.closest('#tbwd-panel, #tbwd-control, #tbwd-filter-menu')) return false;
     const label = btn.getAttribute('aria-label') || '';
     if (/^Send .+ to TorBox$/.test(label) || /^Instant TB \(/.test(label)) return true;
     const text = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-    if (/^(?:TorBox|(?:Instant|DL with) TB(?:\s*\([^)]*\))?|TB Add)$/.test(text)) return true;
+    if (/^(?:TorBox(?:\s*(?:·\s*(?:Cache only|May fetch)|NZB(?:\s*·\s*may fetch)?))?|(?:Instant|DL with) TB(?:\s*\([^)]*\))?|TB if cached|TB Add)$/i.test(text)) return true;
     return text === 'TB' && /^\/hashlist\b/.test(window.location.pathname);
   }
   function schedule(delay = pollDelay()) {
@@ -3595,9 +3608,10 @@
       }
     }
   };
-  const NATIVE_CHIP_BASE = 'cursor-pointer rounded border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
+  const NATIVE_CHIP_BASE = 'min-h-8 rounded-md border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
   const FILTER_ROUTE = /^\/(movie|show|anime)\//;
   const MORE_RESULTS_COOLDOWN = 2100;
+  const AUTO_MORE_TOAST_GRACE = 350;
   const TOAST_FOUND_RE = /^(?:(\d+)\s+unique torrents found\b|No torrents found$)/i;
   const seenToasts = new WeakSet();
   let hasVisitedTorrents = false;
@@ -3607,6 +3621,8 @@
   let autoMoreToastCount = 0;
   let autoMoreClicks = 0;
   let autoMoreNextAt = 0;
+  let autoMoreSeenBtnAt = 0;
+  let autoMoreToastless = false;
   let autoMoreTimer = 0;
   const tierTokenCache = new Map();
   let fMode = null;     // 'torrents' | 'usenet' | null
@@ -3757,11 +3773,14 @@
     }
   }
   function nativeChipClass(scope) {
-    // Herda tipografia, espaçamento e borda do chip nativo vivo no DMM (sem as cores),
-    // para acompanhar futuras mudanças visuais. Sem amostra, usa a classe atual do DMM.
-    const sample = scope?.querySelector('span.cursor-pointer.rounded.border:not(.tbwd-chip)');
+    // Herda altura (min-h-8), raio (rounded-md), tipografia e espaçamento do chip nativo vivo no DMM
+    // (sem as cores), para acompanhar futuras mudanças visuais. Sem amostra, usa a classe atual do DMM.
+    const sample = scope?.querySelector(
+      'button[aria-pressed].border:not(.tbwd-chip), button.rounded-md:not(.tbwd-chip), span.cursor-pointer.rounded.border:not(.tbwd-chip)'
+    );
     const kept = String(sample?.className || NATIVE_CHIP_BASE).split(/\s+/).filter(c => c && !c.includes(':') &&
       (!/^(?:bg|border|text)-/.test(c) || /^text-(?:xs|sm|base|lg|xl|\d+xl)$/.test(c) || /^border-\d+$/.test(c)));
+    if (kept.length && !kept.includes('border')) kept.push('border');
     return kept.join(' ') || NATIVE_CHIP_BASE;
   }
   function closeFilterMenu() {
@@ -3816,18 +3835,14 @@
     fMenu.style.top = `${Math.round(below ? rect.bottom + 4 : rect.top - height - 4)}px`;
   }
   function makeFilterChip(tone, title, handler, hasMenu) {
-    const chip = document.createElement('span');
+    const chip = document.createElement('button');
+    chip.type = 'button';
     chip.className = `${fChipClass} tbwd-chip`;
     chip.dataset.tbwdTone = tone;
     chip.title = title;
-    chip.tabIndex = 0;
-    chip.setAttribute('role', 'button');
     chip.setAttribute('aria-pressed', 'false');
     if (hasMenu) { chip.setAttribute('aria-haspopup', 'menu'); chip.setAttribute('aria-expanded', 'false'); }
     chip.addEventListener('click', event => { event.stopPropagation(); handler(chip); });
-    chip.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); handler(chip); }
-    });
     return chip;
   }
   let fChipClass = NATIVE_CHIP_BASE;
@@ -3851,7 +3866,7 @@
     fGroup.append(fChips.web, fChips.remux, fChips.dv, fChips.hdr10p);
   }
   function nativeTbChip() {
-    return fHost?.querySelector('span[aria-pressed][title="Show only results cached in TorBox"]:not(.tbwd-chip)') || null;
+    return fHost?.querySelector('[aria-pressed][title="Show only results cached in TorBox"]:not(.tbwd-chip)') || null;
   }
   function renderFilterChips() {
     if (!fGroup?.isConnected) return;
@@ -3939,6 +3954,13 @@
     autoMoreToastCount = 0;
     autoMoreClicks = 0;
     autoMoreNextAt = 0;
+    autoMoreSeenBtnAt = 0;
+    autoMoreToastless = false;
+  }
+  function domMatchingTotal() {
+    const el = document.querySelector('span[title="Cached / matching results"]');
+    const m = el?.textContent?.trim().match(/^\d+\s*\/\s*(\d+)$/);
+    return m ? Number(m[1]) : -1;
   }
   function hasSearchError() {
     for (const el of document.querySelectorAll('div.bg-red-900.border-red-400')) {
@@ -3949,12 +3971,7 @@
   function autoClickShowMore() {
     if (autoMoreDone || fMode !== 'torrents' || !visible()) return;
     const target = prefsNow().moreTarget;
-    if (target <= 0) {
-      resetAutoMore();
-      autoMoreDone = true;
-      return;
-    }
-    if (hasSearchError()) {
+    if (target <= 0 || hasSearchError()) {
       resetAutoMore();
       autoMoreDone = true;
       return;
@@ -3965,33 +3982,57 @@
       if (!match) continue;
       seenToasts.add(el);
       autoMoreToastCount++;
+      autoMoreToastless = false;
       const count = match[1] ? Number(match[1]) : 0;
       if (count > autoMoreBaseCount) autoMoreBaseCount = count;
     }
-    if (autoMoreBaseCount > target) {
+    const domTotal = domMatchingTotal();
+    if (autoMoreBaseCount > target || domTotal > target) {
       resetAutoMore();
       autoMoreDone = true;
       return;
     }
-    if (autoMoreBaseCount < 0) return;
-    if (autoMoreTimer && autoMoreNextAt > Date.now()) return;
     const btn = findShowMoreButton();
+    const loading = !!document.querySelector('[data-testid="search-source-progress"]');
     if (!btn) {
-      if (!document.querySelector('[data-testid="search-source-progress"]')) {
+      if (!loading && (autoMoreBaseCount >= 0 || autoMoreToastless || document.querySelector('[data-testid="no-torrents"]'))) {
         resetAutoMore();
         autoMoreDone = true;
       }
       return;
     }
     if (btn.dataset.tbwdClicked) return;
+    if (autoMoreBaseCount < 0 && !autoMoreToastless) {
+      if (loading) return;
+      // No celular (<= 639 px), o DMM suprime o toast de contagem (showSearchCounts() = false).
+      // Aguarda breve janela de graça para toasts assíncronos e, sem toast, pagina por páginas.
+      if (!autoMoreSeenBtnAt) autoMoreSeenBtnAt = Date.now();
+      const graceLeft = autoMoreSeenBtnAt + AUTO_MORE_TOAST_GRACE - Date.now();
+      if (graceLeft > 0) {
+        if (!autoMoreTimer) {
+          autoMoreTimer = setTimeout(() => {
+            autoMoreTimer = 0;
+            autoClickShowMore();
+          }, graceLeft);
+        }
+        return;
+      }
+      autoMoreToastless = true;
+    }
     const isAnime = /^\/anime\//.test(window.location.pathname);
     const step = isAnime ? 50 : 100;
-    const unaccounted = isAnime ? autoMoreClicks : Math.max(0, autoMoreClicks - (autoMoreToastCount - 1));
-    if (autoMoreBaseCount + unaccounted * step > target) {
-      if (isAnime) {
-        resetAutoMore();
-        autoMoreDone = true;
+    if (autoMoreBaseCount >= 0) {
+      const unaccounted = isAnime ? autoMoreClicks : Math.max(0, autoMoreClicks - (autoMoreToastCount - 1));
+      if (autoMoreBaseCount + unaccounted * step > target) {
+        if (isAnime) {
+          resetAutoMore();
+          autoMoreDone = true;
+        }
+        return;
       }
+    } else if (Math.max(domTotal, (autoMoreClicks + 1) * step) > target) {
+      resetAutoMore();
+      autoMoreDone = true;
       return;
     }
     const wait = autoMoreNextAt - Date.now();
@@ -4039,7 +4080,7 @@
         host.insertBefore(fGroup, host.firstChild);
       } else {
         fWrapper = document.createElement('div');
-        fWrapper.className = 'flex items-center gap-2 overflow-x-auto p-2';
+        fWrapper.className = 'mx-2 mt-1 flex items-center gap-1.5 overflow-x-auto py-1';
         fWrapper.appendChild(fGroup);
         host.insertBefore(fWrapper, before);
       }
@@ -4056,25 +4097,23 @@
     if (normTier !== sharedFilterState.tier) {
       sharedFilterState = { ...sharedFilterState, tier: normTier };
     }
-    if (mode === 'torrents' && queryInput()) {
-      // Sincroniza o #query recém-montado com o sharedFilterState mantido entre as abas.
+    const input = mode === 'torrents' ? queryInput() : null;
+    if (input) {
+      // Sincroniza #query recém-montado com sharedFilterState e, quando TorBox está ativo, já
+      // aplica is:tb na mesma escrita (garantindo que o botão TB ✓ apareça mesmo com contagem 0).
       const terms = queryTerms();
       const qState = stateFromTerms(terms);
-      if (qState.fmt !== sharedFilterState.fmt || qState.tier !== sharedFilterState.tier || qState.hdr !== sharedFilterState.hdr) {
+      const needsFilterSync = qState.fmt !== sharedFilterState.fmt ||
+        qState.tier !== sharedFilterState.tier || qState.hdr !== sharedFilterState.hdr;
+      const canSyncTb = tbSyncedInput !== input && (!!nativeTbChip() || !!readDmmTorBoxKey());
+      const hasAnyAvail = terms.some(t => /^is:(?:rd|ad|tb|pm|oc|dl|cached|uncached)$/i.test(t));
+      const needsTbSync = canSyncTb && sharedTb && !hasAnyAvail;
+      if (canSyncTb) tbSyncedInput = input;
+      if (needsFilterSync || needsTbSync) {
         const rest = terms.filter(term => !OUR_TOKENS.has(term));
-        setQueryValue([...rest, ...termsFromState(sharedFilterState)].join(' '));
-      }
-    }
-    if (mode === 'torrents' && queryInput() && tbSyncedInput !== queryInput() && nativeTbChip()) {
-      tbSyncedInput = queryInput();
-      if (sharedTb) {
-        // Adiado: deixa o React concluir a atualização do #query antes do clique no chip nativo.
-        const mediaAtSchedule = activeMediaKey;
-        setTimeout(() => {
-          if (!sharedTb || activeMediaKey !== mediaAtSchedule) return;
-          const native = nativeTbChip();
-          if (native && native.getAttribute('aria-pressed') !== 'true') native.click();
-        }, 120);
+        const nextTerms = [...rest, ...termsFromState(sharedFilterState)];
+        if (needsTbSync) nextTerms.push('is:tb');
+        setQueryValue(nextTerms.join(' '));
       }
     }
     if (mode === 'torrents') {
@@ -4097,7 +4136,15 @@
     filtersInitialized = true;
     const style = document.createElement('style');
     style.textContent = `
-      .tbwd-chip { user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation; }
+      .tbwd-chip {
+        box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0;
+        display:inline-flex; align-items:center; justify-content:center;
+        min-height:2rem; border-radius:.375rem; border:1px solid transparent; padding:2px 8px;
+        font:400 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
+        user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+        transition:transform 75ms, background-color 150ms, color 150ms, border-color 150ms;
+      }
+      .tbwd-chip:active { transform:scale(.98); }
       .tbwd-chip:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       .tbwd-chip[data-tbwd-tone="web"] { border-color:#06b6d4; background:rgb(22 78 99 / .3); color:#cffafe; }
       .tbwd-chip[data-tbwd-tone="remux"] { border-color:#f59e0b; background:rgb(120 53 15 / .3); color:#fef3c7; }
@@ -4154,14 +4201,14 @@
     // O botão Reset do DMM limpa o #query sem disparar "input"; cliques em disponibilidade atualizam sharedTb;
     // cliques de envio ao TorBox aceleram a sondagem.
     document.addEventListener('click', event => {
-      if (event.target?.closest?.('#reset') || event.target?.closest?.('span[title="Reset search"]')) {
+      if (event.target?.closest?.('#reset, [title="Reset search"], [aria-label="Reset search"]')) {
         sharedFilterState = { fmt: null, tier: null, hdr: null };
         sharedTb = false;
         setTimeout(queue, 50);
       } else {
         const native = nativeTbChip();
         const availChip = native?.parentElement?.contains(event.target)
-          ? event.target.closest?.('span[aria-pressed]') : null;
+          ? event.target.closest?.('[aria-pressed]:not(.tbwd-chip)') : null;
         if (availChip) sharedTb = availChip === native ? native.getAttribute('aria-pressed') !== 'true' : false;
         else if (isDmmTorBoxAction(event.target)) boostPolling();
       }
