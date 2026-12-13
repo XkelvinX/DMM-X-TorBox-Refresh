@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.96
+// @version      0.97
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,15 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.97:
+ *   - Limpeza de workarounds legados do DMM antigo:
+ *     * Remove a supressão de toasts empilhados (syncToaster, toastObserver, toastHost e regras
+ *       CSS de [data-rht-toaster]), já que o DMM removeu os toasts de contagem no celular
+ *       (showSearchCounts() = false) e aplica pointer-events:none nativamente aos toasts.
+ *     * Remove fallbacks legados de seletores do DMM antigo (chips <span>, #reset, .overflow-x-auto
+ *       direto) e rótulos de botões TorBox removidos (DL with TB, TB if cached, TB Add) em
+ *       isDmmTorBoxAction(), mantendo apenas os seletores e botões ativos do DMM atual.
  *
  * 0.96:
  *   - Alinhamento completo ao DMM atual (12/12/2026, commit aab44f6, Tailwind v4.3.3):
@@ -218,7 +227,7 @@
  *     (localStorage['tb:apiKey'], incluindo troca de conta) e feedback visual no botão NZB.
  *
  * Revalidado em 13/12/2026:
- *   - DMM v4.0.1 (main aab44f6; Tailwind v4.3.3; react-hot-toast 2.5+/2.6 [data-rht-toaster];
+ *   - DMM v4.0.1 (main aab44f6; Tailwind v4.3.3;
  *     AvailabilityTokens/SearchControls/SearchTokens/CacheAction/FloatingLibraryIndicator/UsenetResults/toastOptions/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
@@ -232,7 +241,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.96';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.97';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -544,7 +553,7 @@
           if (!placementChanged && !anchor?.isConnected && hasAnchorInList(record.addedNodes)) placementChanged = true;
         }
         if (placementChanged) queuePlacement();
-        if (pageChanged) { syncToaster(); dmmFilterQueue?.(); }
+        if (pageChanged) dmmFilterQueue?.();
       }).observe(document.body, { childList: true, subtree: true });
     }
     window.addEventListener('resize', queuePlacement);
@@ -2537,7 +2546,7 @@
     const label = btn.getAttribute('aria-label') || '';
     if (/^Send .+ to TorBox$/.test(label) || /^Instant TB \(/.test(label)) return true;
     const text = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-    if (/^(?:TorBox(?:\s*(?:·\s*(?:Cache only|May fetch)|NZB(?:\s*·\s*may fetch)?))?|(?:Instant|DL with) TB(?:\s*\([^)]*\))?|TB if cached|TB Add)$/i.test(text)) return true;
+    if (/^(?:TorBox\s*(?:·\s*(?:Cache only|May fetch)|NZB(?:\s*·\s*may fetch)?)|Instant TB\s*\([^)]+\))$/i.test(text)) return true;
     return text === 'TB' && /^\/hashlist\b/.test(window.location.pathname);
   }
   function schedule(delay = pollDelay()) {
@@ -3634,8 +3643,6 @@
   let fMenuFor = null;
   let fFrame = 0;
   let dmmFilterQueue = null;
-  let toastHost = null;
-  let toastObserver = null;
   let filtersInitialized = false;
   const isShowRoute = () => /^\/show\//.test(window.location.pathname);
   function tierNames(fmt, tier, show) {
@@ -3776,7 +3783,7 @@
     // Herda altura (min-h-8), raio (rounded-md), tipografia e espaçamento do chip nativo vivo no DMM
     // (sem as cores), para acompanhar futuras mudanças visuais. Sem amostra, usa a classe atual do DMM.
     const sample = scope?.querySelector(
-      'button[aria-pressed].border:not(.tbwd-chip), button.rounded-md:not(.tbwd-chip), span.cursor-pointer.rounded.border:not(.tbwd-chip)'
+      'button[aria-pressed].border:not(.tbwd-chip), button.rounded-md:not(.tbwd-chip)'
     );
     const kept = String(sample?.className || NATIVE_CHIP_BASE).split(/\s+/).filter(c => c && !c.includes(':') &&
       (!/^(?:bg|border|text)-/.test(c) || /^text-(?:xs|sm|base|lg|xl|\d+xl)$/.test(c) || /^border-\d+$/.test(c)));
@@ -3866,7 +3873,7 @@
     fGroup.append(fChips.web, fChips.remux, fChips.dv, fChips.hdr10p);
   }
   function nativeTbChip() {
-    return fHost?.querySelector('[aria-pressed][title="Show only results cached in TorBox"]:not(.tbwd-chip)') || null;
+    return fHost?.querySelector('button[aria-pressed][title="Show only results cached in TorBox"]:not(.tbwd-chip)') || null;
   }
   function renderFilterChips() {
     if (!fGroup?.isConnected) return;
@@ -3890,11 +3897,10 @@
     if (group && fGroup.nextElementSibling !== group) fHost.insertBefore(group, fGroup.nextSibling);
   }
   function findTokenBar() {
-    // Barra de chips logo abaixo do #query (filmes: a própria barra; séries: dentro do
-    // contêiner que também traz a navegação de episódios).
+    // Barra de chips em SearchControls (último .overflow-x-auto do contêiner logo abaixo do #query;
+    // em séries/animes o primeiro .overflow-x-auto é a navegação de episódios).
     const next = queryInput()?.parentElement?.nextElementSibling;
     if (!next) return null;
-    if (next.matches('.overflow-x-auto')) return next;
     const bars = next.querySelectorAll(':scope > .overflow-x-auto');
     return bars.length ? bars[bars.length - 1] : null;
   }
@@ -3904,47 +3910,6 @@
       if (btns[i].textContent?.trim() === 'Show More Results') return btns[i];
     }
     return null;
-  }
-  function toastWrapper(node, toaster) {
-    let cur = node?.nodeType === 1 ? node : node?.parentElement;
-    while (cur && cur.parentElement !== toaster) cur = cur.parentElement;
-    return cur || null;
-  }
-  function setActiveToast(toaster, target) {
-    for (const child of toaster.children) {
-      if (child === target) {
-        if (child.dataset.tbwdActive !== '1') child.dataset.tbwdActive = '1';
-      } else if (child.dataset.tbwdActive) {
-        delete child.dataset.tbwdActive;
-      }
-    }
-  }
-  function syncToaster() {
-    if (toastHost?.isConnected) return;
-    const toaster = document.querySelector('[data-rht-toaster]');
-    if (toaster === toastHost) return;
-    toastObserver?.disconnect();
-    toastObserver = null;
-    toastHost = toaster;
-    if (!toaster) return;
-    if (toaster.firstElementChild) setActiveToast(toaster, toaster.firstElementChild);
-    toastObserver = new MutationObserver(records => {
-      let added = null, updated = null;
-      for (const record of records) {
-        if (record.target === toaster) {
-          for (const node of record.addedNodes) {
-            if (node.nodeType === 1 && node.parentElement === toaster &&
-                (!added || node === toaster.firstElementChild)) added = node;
-          }
-        } else {
-          const wrap = toastWrapper(record.target, toaster);
-          if (wrap && wrap.isConnected) updated = wrap;
-        }
-      }
-      const next = added || updated;
-      if (next) setActiveToast(toaster, next);
-    });
-    toastObserver.observe(toaster, { childList: true, subtree: true, characterData: true });
   }
   function resetAutoMore() {
     clearTimeout(autoMoreTimer);
@@ -4176,12 +4141,8 @@
       #tbwd-filter-menu button[aria-checked="true"] { background:#1f2937; color:#fff; font-weight:600; }
       #tbwd-filter-menu button:focus-visible { outline:2px solid #22d3ee; outline-offset:-2px; }
       @media(hover:hover) { #tbwd-filter-menu button:hover { background:#374151; } }
-      [data-rht-toaster] > div { transform:none !important; transition:none !important; }
-      [data-rht-toaster] > div:not([data-tbwd-active="1"]) { visibility:hidden !important; opacity:0 !important; pointer-events:none !important; }
-      [data-rht-toaster] > div:not([data-tbwd-active="1"]) * { pointer-events:none !important; }
     `;
     (document.head || document.documentElement).appendChild(style);
-    syncToaster();
     const queue = () => {
       if (fFrame) return;
       fFrame = requestAnimationFrame(() => { fFrame = 0; ensureFilterBar(); });
@@ -4201,14 +4162,14 @@
     // O botão Reset do DMM limpa o #query sem disparar "input"; cliques em disponibilidade atualizam sharedTb;
     // cliques de envio ao TorBox aceleram a sondagem.
     document.addEventListener('click', event => {
-      if (event.target?.closest?.('#reset, [title="Reset search"], [aria-label="Reset search"]')) {
+      if (event.target?.closest?.('button[title="Reset search"], button[aria-label="Reset search"]')) {
         sharedFilterState = { fmt: null, tier: null, hdr: null };
         sharedTb = false;
         setTimeout(queue, 50);
       } else {
         const native = nativeTbChip();
         const availChip = native?.parentElement?.contains(event.target)
-          ? event.target.closest?.('[aria-pressed]:not(.tbwd-chip)') : null;
+          ? event.target.closest?.('button[aria-pressed]:not(.tbwd-chip)') : null;
         if (availChip) sharedTb = availChip === native ? native.getAttribute('aria-pressed') !== 'true' : false;
         else if (isDmmTorBoxAction(event.target)) boostPolling();
       }
