@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM X TorBox Auto Refresh
 // @namespace    kelvin.torbox.webdav
-// @version      0.98
+// @version      0.99
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -44,6 +44,16 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 0.99:
+ *   - Reformulação visual alinhada ao DMM v4.0.1 (commit aab44f6, paleta Tailwind gray-*):
+ *     * Cabeçalho enxuto ("DMM × TorBox Enhanced") com ponto de status vivo e botão fechar bordado.
+ *     * Painel e menu dropdown de filtros com fundo translúcido em vidro fosco (backdrop-filter).
+ *     * Abas no estilo ResultsTabs, acordeões em Opções no estilo ReleaseSection (com chevron
+ *       rotativo), badges por serviço (TB em indigo #4f46e5), filete lateral de 3 px nos cards
+ *       por categoria e codificação semântica de botões DMM com ícones Lucide inline.
+ *     * Ícone RefreshCw giratório no botão flutuante durante Verificando/Atualizando e alvos de
+ *       toque mínimos de 32 px em telas touch (@media pointer:coarse).
  *
  * 0.98:
  *   - Limpeza e otimização de código:
@@ -254,7 +264,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.98';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '0.99';
   const SCRIPT_TITLE = 'DMM X TorBox Auto Refresh';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -373,11 +383,11 @@
   let revision = 0;
   let button;
   let labelNode;
-  let panel, panelTabBtns, panelTabPanels, panelAccount, panelDetail, panelPrimaryBtn, panelPause;
+  let panel, panelDot, panelTabBtns, panelTabPanels, panelAccount, panelDetail, panelPrimaryBtn, panelPause;
   let panelSections, secActive, secActiveTitle, secActiveList, secQueued, secQueuedTitle, secQueuedList, secReady, secReadyList, secEmpty;
   let panelSearchBox, panelSearchNoKey, panelSearchInput, panelSearchOut;
   let panelMediaBox, panelMediaInput, panelMediaOut;
-  let panelOptBtns, panelOptBoxes, panelEventsBtn, panelEventsOut, panelPrefsFields, panelPrefsHint, panelDiagText, panelCopy;
+  let panelOptBtns, panelOptBoxes, panelEventsAcc, panelEventsOut, panelPrefsFields, panelPrefsHint, panelDiagText, panelCopy;
   let activeTab = 'downloads';
   let openOptBox = '';
   let lastAccountSig = '';
@@ -588,25 +598,44 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   // Traços próprios no estilo Lucide usado pelo DMM. Sem dependência externa.
   const ICONS = {
-    cloud: ['M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 20 10a4 4 0 0 1-1 8H7'],
-    clock: ['M12 8v4l3 2'],
-    pause: ['M9 7v10', 'M15 7v10'],
-    settings: ['M12 5v14', 'M5 12h14'],
-    alert: ['M12 8v4', 'M12 16h.01'],
-    close: ['M18 6 6 18', 'm6 6 12 12']
+    cloud: { p: ['M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z'] },
+    clock: { c: [[12, 12, 10]], p: ['M12 6v6l4 2'] },
+    pause: { p: ['M14 4h4v16h-4z', 'M6 4h4v16H6z'] },
+    settings: { p: ['M12 5v14', 'M5 12h14'] },
+    alert: { c: [[12, 12, 10]], p: ['M12 8v4', 'M12 16h.01'] },
+    close: { p: ['M18 6 6 18', 'm6 6 12 12'] },
+    refresh: { p: ['M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8', 'M21 3v5h-5', 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16', 'M8 16H3v5'] },
+    download: { p: ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'm7 10 5 5 5-5', 'M12 15V3'] },
+    search: { c: [[11, 11, 8]], p: ['m21 21-4.3-4.3'] },
+    sliders: { p: ['M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M2 14h4', 'M10 8h4', 'M18 16h4'] },
+    play: { p: ['M6 4l14 8-14 8V4z'] },
+    link: { p: ['M9 17H7A5 5 0 0 1 7 7h2', 'M15 7h2a5 5 0 1 1 0 10h-2', 'M8 12h8'] },
+    info: { c: [[12, 12, 10]], p: ['M12 16v-4', 'M12 8h.01'] },
+    trash: { p: ['M3 6h18', 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6', 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'] },
+    chevron: { p: ['m6 9 6 6 6-6'] },
+    bell: { p: ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.94 1.94 0 0 0 3.4 0'] },
+    terminal: { p: ['m4 17 6-6-6-6', 'M12 19h8'] },
+    key: { c: [[7.5, 15.5, 5.5]], p: ['m21 2-9.6 9.6', 'm15.5 7.5 3 3L22 7l-3-3'] },
+    copy: { p: ['M8 8h12v12H8z', 'M4 16H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v1'] }
   };
-  function icon(name) {
+  function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, 'svg');
-    for (const [k, v] of Object.entries({viewBox:'0 0 24 24', width:'16', height:'16',
-      fill:'none', stroke:'currentColor', 'stroke-width':'1.7',
+    const sz = String(size);
+    for (const [k, v] of Object.entries({viewBox:'0 0 24 24', width:sz, height:sz,
+      fill:'none', stroke:'currentColor', 'stroke-width':'1.9',
       'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':'true'}))
       svg.setAttribute(k, v);
-    if (name === 'clock' || name === 'alert') {
-      const circle = document.createElementNS(SVG_NS, 'circle');
-      for (const [k,v] of Object.entries({cx:'12',cy:'12',r:'9'})) circle.setAttribute(k,v);
-      svg.appendChild(circle);
+    const def = ICONS[name] || ICONS.cloud;
+    if (def.c) {
+      for (const [cx, cy, r] of def.c) {
+        const circle = document.createElementNS(SVG_NS, 'circle');
+        circle.setAttribute('cx', String(cx));
+        circle.setAttribute('cy', String(cy));
+        circle.setAttribute('r', String(r));
+        svg.appendChild(circle);
+      }
     }
-    for (const d of ICONS[name]) {
+    for (const d of def.p) {
       const path = document.createElementNS(SVG_NS, 'path');
       path.setAttribute('d', d);
       svg.appendChild(path);
@@ -624,7 +653,7 @@
       mode = 'pending'; text = pendingCount ? `${pendingCount}${unknownCount ? '+' : ''}` : '?';
     }
     else if (info.clock) symbol = 'clock';
-    else if (info.busy) mode = 'busy';
+    else if (info.busy) { mode = 'busy'; symbol = 'refresh'; }
     const label = text || `icon:${symbol}`;
     if (labelNode.dataset.label !== label) {
       labelNode.replaceChildren(text ? document.createTextNode(text) : icon(symbol));
@@ -635,6 +664,12 @@
     if (button.dataset.state !== mode) button.dataset.state = mode;
     if (button.dataset.digits !== digits) button.dataset.digits = digits;
     if (button.getAttribute('aria-label') !== ariaLabel) button.setAttribute('aria-label', ariaLabel);
+    if (panelDot && panelDot.dataset.state !== mode) panelDot.dataset.state = mode;
+    if (panelDetail) {
+      const detailTone = mode === 'error' ? 'danger' : mode === 'warning' ? 'warn'
+        : mode === 'success' ? 'ok' : mode === 'busy' ? 'info' : 'neutral';
+      if (panelDetail.dataset.tone !== detailTone) panelDetail.dataset.tone = detailTone;
+    }
     // Sem title: evita também o balão nativo de tooltip.
     renderPanel();
   }
@@ -1507,8 +1542,8 @@
     };
     const cfg = map[kind];
     if (!cfg) return;
-    const prevText = btn?.textContent || '';
-    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    const prevText = btn?._lbl?.textContent || btn?.textContent || '';
+    if (btn) { btn.disabled = true; setBtnText(btn, '...'); }
     try {
       const res = await request(`${API}${cfg.path}`, `Bearer ${key}`, {
         method: 'POST',
@@ -1522,7 +1557,7 @@
       schedule(0);
     } catch (e) {
       notify(e?.message || 'Não foi possível executar a ação no TorBox.');
-      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+      if (btn) { btn.disabled = false; setBtnText(btn, prevText); }
     }
   }
   function directLinkKey(item, file) {
@@ -1582,7 +1617,7 @@
       card.appendChild(bar);
     }
     const link = document.createElement('a');
-    link.className = 'tbwd-mini tbwd-mini-primary tbwd-infuse-link';
+    link.className = 'tbwd-mini tbwd-mini-watch tbwd-infuse-link';
     link.href = infuseHref;
     link.rel = 'noopener';
     link.textContent = fileName ? `Abrir ${fileName} no Infuse ↗` : 'Abrir no Infuse ↗';
@@ -1602,8 +1637,8 @@
       notify('Abrindo no Infuse…');
       return;
     }
-    const prevText = btn?.textContent || '';
-    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    const prevText = btn?._lbl?.textContent || btn?.textContent || '';
+    if (btn) { btn.disabled = true; setBtnText(btn, '...'); }
     try {
       const url = await requestDirectLink(item, file);
       const infuseHref = `infuse://x-callback-url/play?url=${encodeURIComponent(url)}`;
@@ -1613,30 +1648,30 @@
     } catch (e) {
       notify(e?.message || 'Falha ao solicitar link para o Infuse.');
     } finally {
-      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = prevText; }
+      if (btn && btn.isConnected) { btn.disabled = false; setBtnText(btn, prevText); }
     }
   }
   async function copyDirectLink(item, btn, chosenFile) {
     const file = chosenFile || pickVideoFile(item.files);
     if (!file) { notify('Nenhum arquivo disponível neste item.'); return; }
-    const prevText = btn?.textContent || '';
+    const prevText = btn?._lbl?.textContent || btn?.textContent || '';
     const finishCopy = async url => {
       const copied = await copyText(url);
       notify(copied ? 'Link direto copiado para a área de transferência.' : 'Não foi possível copiar o link.');
       if (btn && btn.isConnected) {
-        btn.textContent = copied ? 'Copiado' : prevText;
-        setTimeout(() => { if (btn.isConnected) btn.textContent = prevText; }, 1600);
+        setBtnText(btn, copied ? 'Copiado' : prevText);
+        setTimeout(() => { if (btn.isConnected) setBtnText(btn, prevText); }, 1600);
       }
     };
     const hit = cachedDirectLink(item, file);
     if (hit) { await finishCopy(hit.url); return; }
-    if (btn) { btn.disabled = true; btn.textContent = '...'; }
+    if (btn) { btn.disabled = true; setBtnText(btn, '...'); }
     try {
       const url = await requestDirectLink(item, file);
       await finishCopy(url);
     } catch (e) {
       notify(e?.message || 'Falha ao gerar link direto.');
-      if (btn && btn.isConnected) btn.textContent = prevText;
+      if (btn && btn.isConnected) setBtnText(btn, prevText);
     } finally {
       if (btn && btn.isConnected) btn.disabled = false;
     }
@@ -1716,8 +1751,8 @@
     const bar = document.createElement('div');
     bar.className = 'tbwd-item-btns';
     bar.append(
-      miniBtn('Atualizar', () => void fetchServerEvents()),
-      miniBtn('Limpar tudo', b => void clearServerEvent(null, b), 'danger')
+      miniBtn('Atualizar', () => void fetchServerEvents(), 'primary', 'refresh'),
+      miniBtn('Limpar tudo', b => void clearServerEvent(null, b), 'danger', 'trash')
     );
     panelEventsOut.appendChild(bar);
     for (const ev of serverEvents.slice(0, 15)) {
@@ -1740,19 +1775,35 @@
       panelEventsOut.appendChild(row);
     }
   }
-  function miniBtn(text, handler, variant = '') {
+  function setBtnText(btn, text) {
+    if (!btn) return;
+    const target = btn._lbl || btn;
+    if (target.textContent !== text) target.textContent = text;
+  }
+  function decorateBtn(b, text, iconName, iconSize) {
+    if (!iconName) {
+      b.textContent = text;
+      return;
+    }
+    const lbl = document.createElement('span');
+    lbl.className = 'tbwd-btn-lbl';
+    lbl.textContent = text;
+    b._lbl = lbl;
+    b.append(icon(iconName, iconSize), lbl);
+  }
+  function miniBtn(text, handler, variant = '', iconName = '') {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = `tbwd-mini${variant ? ` tbwd-mini-${variant}` : ''}`;
-    b.textContent = text;
+    decorateBtn(b, text, iconName, 12);
     b.addEventListener('click', event => { event.stopPropagation(); handler(b); });
     return b;
   }
-  function action(text, handler, close = true, variant = '') {
+  function action(text, handler, close = true, variant = '', iconName = '') {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = `tbwd-action${variant ? ` tbwd-action-${variant}` : ''}`;
-    b.textContent = text;
+    decorateBtn(b, text, iconName, 14);
     b.addEventListener('click', event => {
       event.stopPropagation();
       if (close) closePanel();
@@ -1769,34 +1820,41 @@
     panel.setAttribute('aria-label', `Controles do ${SCRIPT_TITLE}`);
     const header = document.createElement('div');
     header.className = 'tbwd-header';
+    const headMain = document.createElement('div');
+    headMain.className = 'tbwd-head-main';
+    panelDot = document.createElement('span');
+    panelDot.className = 'tbwd-dot';
+    panelDot.dataset.state = 'idle';
+    panelDot.setAttribute('aria-hidden', 'true');
     const title = document.createElement('h2');
     title.className = 'tbwd-title';
-    title.textContent = `${SCRIPT_TITLE} ${SCRIPT_VERSION}`;
+    title.textContent = 'DMM × TorBox Enhanced';
+    headMain.append(panelDot, title);
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'tbwd-close';
     closeBtn.setAttribute('aria-label', 'Fechar');
-    closeBtn.appendChild(icon('close'));
+    closeBtn.appendChild(icon('close', 15));
     closeBtn.addEventListener('click', event => {
       event.stopPropagation();
       closePanel();
       button?.focus();
     });
-    header.append(title, closeBtn);
+    header.append(headMain, closeBtn);
 
     const tablist = document.createElement('div');
     tablist.className = 'tbwd-tabs';
     tablist.setAttribute('role', 'tablist');
     panelTabBtns = {};
     panelTabPanels = {};
-    const makeTab = (id, label) => {
+    const makeTab = (id, label, iconName) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'tbwd-tab';
       b.dataset.tbwdTab = id;
       b.setAttribute('role', 'tab');
       b.setAttribute('aria-selected', id === activeTab ? 'true' : 'false');
-      b.textContent = label;
+      decorateBtn(b, label, iconName, 13);
       b.addEventListener('click', event => { event.stopPropagation(); setActiveTab(id); });
       panelTabBtns[id] = b;
       tablist.appendChild(b);
@@ -1808,9 +1866,9 @@
       panelTabPanels[id] = p;
       return p;
     };
-    const tabDownloads = makeTab('downloads', 'Downloads');
-    const tabSearch = makeTab('search', 'Buscar');
-    const tabOptions = makeTab('options', 'Opções');
+    const tabDownloads = makeTab('downloads', 'Downloads', 'download');
+    const tabSearch = makeTab('search', 'Buscar', 'search');
+    const tabOptions = makeTab('options', 'Opções', 'sliders');
 
     // Aba Downloads: conta, status, ações rápidas e seções incrementais
     panelAccount = document.createElement('div');
@@ -1821,8 +1879,8 @@
     panelDetail.setAttribute('aria-live', 'polite');
     const quickBar = document.createElement('div');
     quickBar.className = 'tbwd-quick-bar';
-    panelPrimaryBtn = action('Verificar e atualizar', requestManual, true, 'primary');
-    panelPause = action('Pausar', togglePause, false);
+    panelPrimaryBtn = action('Verificar e atualizar', requestManual, true, 'primary', 'refresh');
+    panelPause = action('Pausar', togglePause, false, '', 'pause');
     quickBar.append(panelPrimaryBtn, panelPause);
     panelSections = document.createElement('div');
     panelSections.className = 'tbwd-sections';
@@ -1850,7 +1908,7 @@
 
     // Aba Buscar: busca na biblioteca TorBox + MediaInfo manual (DMM)
     panelSearchBox = document.createElement('div');
-    panelSearchBox.className = 'tbwd-search-box';
+    panelSearchBox.className = 'tbwd-search-box tbwd-card-box';
     panelSearchBox.hidden = true;
     const sHead = document.createElement('div');
     sHead.className = 'tbwd-sec-title';
@@ -1865,8 +1923,9 @@
     panelSearchInput.addEventListener('keydown', event => {
       if (event.key === 'Enter') { event.preventDefault(); void runLibrarySearch(); }
     });
-    const sGo = miniBtn('Buscar', () => void runLibrarySearch(), 'primary');
+    const sGo = miniBtn('Buscar', () => void runLibrarySearch(), 'primary', 'search');
     const sClr = miniBtn('×', () => { panelSearchInput.value = ''; panelSearchOut.replaceChildren(); });
+    sClr.setAttribute('aria-label', 'Limpar busca');
     sRow.append(panelSearchInput, sGo, sClr);
     panelSearchOut = document.createElement('div');
     panelSearchOut.className = 'tbwd-search-out';
@@ -1901,7 +1960,7 @@
         } catch { /* iOS pode exigir colagem manual no campo */ }
         panelMediaInput.focus();
       });
-      const goBtn = miniBtn('Ver', () => void runMediaLookup(), 'primary');
+      const goBtn = miniBtn('Ver', () => void runMediaLookup(), 'primary', 'info');
       row.append(panelMediaInput, pasteBtn, goBtn);
       panelMediaOut = document.createElement('div');
       panelMediaOut.className = 'tbwd-mi-result';
@@ -1909,21 +1968,28 @@
       tabSearch.appendChild(panelMediaBox);
     }
 
-    // Aba Opções: acordeão exclusivo (Preferências, Eventos, Diagnóstico) + chave
+    // Aba Opções: acordeão exclusivo no estilo ReleaseSection + conta TorBox
     panelOptBtns = {};
     panelOptBoxes = {};
     const optGroup = document.createElement('div');
     optGroup.className = 'tbwd-actions';
-    const addAccordion = (id, label, box) => {
-      const b = action(label, () => toggleOptionBox(id), false);
+    const addAccordion = (id, label, box, iconName) => {
+      const acc = document.createElement('div');
+      acc.className = 'tbwd-acc';
+      const b = action(label, () => toggleOptionBox(id), false, '', iconName);
+      b.classList.add('tbwd-acc-head');
+      const chev = icon('chevron', 14);
+      chev.classList.add('tbwd-chev');
+      b.appendChild(chev);
       b.dataset.tbwdOpt = id;
       b.setAttribute('aria-expanded', 'false');
       box.dataset.tbwdBox = id;
       box.hidden = true;
       panelOptBtns[id] = b;
       panelOptBoxes[id] = box;
-      optGroup.append(b, box);
-      return b;
+      acc.append(b, box);
+      optGroup.appendChild(acc);
+      return acc;
     };
 
     if (IS_DMM) {
@@ -1973,7 +2039,7 @@
       );
       panelPrefsFields = { fmt: fFmt.sel, tier: fTier.sel, hdr: fHdr.sel, tb: tbChk, moreTarget: moreInp };
       prefsBox.append(fFmt.wrap, fTier.wrap, panelPrefsHint, fHdr.wrap, tbWrap, moreWrap, pBtns);
-      addAccordion('prefs', 'Preferências de filtro', prefsBox);
+      addAccordion('prefs', 'Preferências de filtro', prefsBox, 'sliders');
     }
 
     const eventsBox = document.createElement('div');
@@ -1981,18 +2047,22 @@
     panelEventsOut = document.createElement('div');
     panelEventsOut.className = 'tbwd-ev-list';
     eventsBox.appendChild(panelEventsOut);
-    panelEventsBtn = addAccordion('events', 'Eventos TorBox', eventsBox);
+    panelEventsAcc = addAccordion('events', 'Eventos TorBox', eventsBox, 'bell');
 
     const diagBox = document.createElement('div');
     diagBox.className = 'tbwd-diag tbwd-opt-panel';
     panelDiagText = document.createElement('pre');
-    panelCopy = action('Copiar diagnóstico', copyDiagnostics, false);
+    panelCopy = action('Copiar diagnóstico', copyDiagnostics, false, '', 'copy');
     diagBox.append(panelDiagText, panelCopy);
-    addAccordion('diag', 'Ver diagnóstico', diagBox);
+    addAccordion('diag', 'Ver diagnóstico', diagBox, 'terminal');
 
+    const keyHeading = document.createElement('div');
+    keyHeading.className = 'tbwd-sec-title tbwd-opt-sep';
+    keyHeading.textContent = 'Conta TorBox';
     optGroup.append(
-      action('Definir/trocar API key', configure),
-      action('Apagar chave armazenada', forget, true, 'danger')
+      keyHeading,
+      action('Definir/trocar API key', configure, true, '', 'key'),
+      action('Apagar chave armazenada', forget, true, 'danger', 'trash')
     );
     tabOptions.appendChild(optGroup);
 
@@ -2039,7 +2109,7 @@
     if (id === 'prefs') syncPrefsUi();
     else if (id === 'events') void fetchServerEvents();
     else if (id === 'diag') {
-      panelCopy.textContent = 'Copiar diagnóstico';
+      setBtnText(panelCopy, 'Copiar diagnóstico');
       panelDiagText.textContent = diagnosticsText();
     }
     updatePlacement();
@@ -2177,10 +2247,12 @@
     const btn = miniBtn('MI', async b => {
       if (openMediaKeys.has(key)) {
         openMediaKeys.delete(key);
+        b.setAttribute('aria-pressed', 'false');
         if (slot) slot.hidden = true;
         return;
       }
       openMediaKeys.add(key);
+      b.setAttribute('aria-pressed', 'true');
       const box = ensureSlot();
       box.hidden = false;
       box.textContent = 'Consultando…';
@@ -2188,7 +2260,8 @@
       const res = await fetchItemMediaInfo(item, allowProbe);
       if (b.isConnected) b.disabled = false;
       if (openMediaKeys.has(key) && box.isConnected) renderMediaInfoRows(box, res);
-    });
+    }, 'mi', 'info');
+    btn.setAttribute('aria-pressed', openMediaKeys.has(key) ? 'true' : 'false');
     const cached = mediaInfoCache.get(key) || (hash && mediaInfoCache.get(hash));
     if (openMediaKeys.has(key) && cached) {
       const box = ensureSlot();
@@ -2199,11 +2272,12 @@
   }
   function renderReadyCard(item, allowNonReady = false, precomputedVideos = null) {
     const card = document.createElement('div');
-    card.className = 'tbwd-item';
+    card.className = allowNonReady && !item.ready ? 'tbwd-item tbwd-item-active' : 'tbwd-item tbwd-item-ready';
     const top = document.createElement('div');
     top.className = 'tbwd-item-top';
     const badge = document.createElement('span');
     badge.className = 'tbwd-badge';
+    badge.dataset.kind = item.kind;
     badge.textContent = KIND_BADGE[item.kind] || item.kind;
     const name = document.createElement('span');
     name.className = 'tbwd-item-name';
@@ -2237,28 +2311,32 @@
         const fActs = document.createElement('span');
         fActs.className = 'tbwd-file-acts';
         fActs.append(
-          miniBtn('▶', b => void openInInfuse(item, b, f, card), 'primary'),
-          miniBtn('Link', b => void copyDirectLink(item, b, f))
+          miniBtn('▶', b => void openInInfuse(item, b, f, card), 'watch'),
+          miniBtn('Link', b => void copyDirectLink(item, b, f), 'link', 'link')
         );
         fRow.append(fName, fActs);
         return fRow;
       }));
     };
     if (videos.length > 1) {
-      btns.appendChild(miniBtn(`▶ Infuse (${videos.length}) ▾`, () => {
+      const packBtn = miniBtn(`▶ Infuse (${videos.length}) ▾`, b => {
         if (openFilesKeys.has(fileKey)) {
           openFilesKeys.delete(fileKey);
+          b.setAttribute('aria-expanded', 'false');
           if (filesBox) filesBox.hidden = true;
           return;
         }
         openFilesKeys.add(fileKey);
+        b.setAttribute('aria-expanded', 'true');
         renderFilesList();
         filesBox.hidden = false;
-      }, 'primary'));
+      }, 'watch');
+      packBtn.setAttribute('aria-expanded', openFilesKeys.has(fileKey) ? 'true' : 'false');
+      btns.appendChild(packBtn);
     } else if (videos.length === 1) {
       btns.append(
-        miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'primary'),
-        miniBtn('Link', b => void copyDirectLink(item, b, videos[0]))
+        miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'watch'),
+        miniBtn('Link', b => void copyDirectLink(item, b, videos[0]), 'link', 'link')
       );
     }
     const canDmm = IS_DMM && item.kind === 'torrents' && HASH40_RE.test(item.hash);
@@ -2267,7 +2345,7 @@
     if (canDmm || canProbe) {
       btns.appendChild(buildItemMediaButton(item, card, canProbe));
     }
-    btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger'));
+    btns.appendChild(miniBtn('Excluir', b => void controlDownload(item.kind, item.id, 'delete', b), 'danger', 'trash'));
     card.append(top);
     if (meta.textContent) card.appendChild(meta);
     card.appendChild(btns);
@@ -2289,14 +2367,15 @@
     const st = item.state.toLowerCase();
     const nodes = [];
     if (item.kind === 'torrents') {
-      if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b)));
-      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b)));
+      if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b), 'success', 'play'));
+      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b), 'primary', 'refresh'));
       if (IS_DMM && HASH40_RE.test(item.hash)) nodes.push(buildItemMediaButton(item, entry.card, false));
     } else if (item.kind === 'usenet') {
       const isPaused = /paused|stopped/.test(st);
-      nodes.push(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', entry.item.id, isPaused ? 'resume' : 'pause', b)));
+      nodes.push(miniBtn(isPaused ? 'Retomar' : 'Pausar', b => void controlDownload('usenet', entry.item.id, isPaused ? 'resume' : 'pause', b),
+        isPaused ? 'success' : '', isPaused ? 'play' : 'pause'));
     }
-    nodes.push(miniBtn('Excluir', b => void controlDownload(entry.item.kind, entry.item.id, 'delete', b), 'danger'));
+    nodes.push(miniBtn('Excluir', b => void controlDownload(entry.item.kind, entry.item.id, 'delete', b), 'danger', 'trash'));
     entry.btnsEl.replaceChildren(...nodes);
   }
   function syncActiveSection() {
@@ -2319,17 +2398,19 @@
       const metaText = [`${pct}%`, formatSpeed(item.speed), eta ? `ETA ${eta}` : '', item.state]
         .filter(Boolean).join(' • ');
       const st = item.state.toLowerCase();
+      const isPausedBar = /paused|stalled|stopped/.test(st);
       const btnSig = item.kind === 'torrents'
-        ? `t:${/paused|stalled|stopped/.test(st) ? 1 : 0}:${IS_DMM && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : ''}`
+        ? `t:${isPausedBar ? 1 : 0}:${IS_DMM && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : ''}`
         : item.kind === 'usenet' ? `u:${/paused|stopped/.test(st) ? 1 : 0}` : 'w';
       let entry = activeCardMap.get(key);
       if (!entry) {
         const card = document.createElement('div');
-        card.className = 'tbwd-item';
+        card.className = 'tbwd-item tbwd-item-active';
         const top = document.createElement('div');
         top.className = 'tbwd-item-top';
         const badge = document.createElement('span');
         badge.className = 'tbwd-badge';
+        badge.dataset.kind = item.kind;
         badge.textContent = KIND_BADGE[item.kind] || item.kind;
         const nameEl = document.createElement('span');
         nameEl.className = 'tbwd-item-name';
@@ -2340,6 +2421,7 @@
         const fillEl = document.createElement('div');
         fillEl.className = 'tbwd-bar-fill';
         fillEl.style.width = width;
+        if (isPausedBar) fillEl.dataset.paused = '1';
         bar.appendChild(fillEl);
         const metaEl = document.createElement('div');
         metaEl.className = 'tbwd-item-meta';
@@ -2354,6 +2436,8 @@
         entry.item = item;
         if (entry.nameEl.textContent !== item.name) entry.nameEl.textContent = item.name;
         if (entry.fillEl.style.width !== width) entry.fillEl.style.width = width;
+        const pausedFlag = isPausedBar ? '1' : '';
+        if ((entry.fillEl.dataset.paused || '') !== pausedFlag) entry.fillEl.dataset.paused = pausedFlag;
         if (entry.metaEl.textContent !== metaText) entry.metaEl.textContent = metaText;
         if (entry.btnSig !== btnSig) {
           entry.btnSig = btnSig;
@@ -2379,12 +2463,14 @@
     secQueuedTitle.textContent = `Na fila (${queuedItems.length})`;
     secQueuedList.replaceChildren(...slice.map(q => {
       const card = document.createElement('div');
-      card.className = 'tbwd-item';
+      card.className = 'tbwd-item tbwd-item-queued';
       const top = document.createElement('div');
       top.className = 'tbwd-item-top';
+      const qKind = KIND_FROM_TYPE[q.type] || '';
       const badge = document.createElement('span');
       badge.className = 'tbwd-badge';
-      badge.textContent = KIND_BADGE[KIND_FROM_TYPE[q.type]] || String(q.type || 'Q').toUpperCase();
+      if (qKind) badge.dataset.kind = qKind;
+      badge.textContent = KIND_BADGE[qKind] || String(q.type || 'Q').toUpperCase();
       const name = document.createElement('span');
       name.className = 'tbwd-item-name';
       name.textContent = String(q.name_override || q.name || `#${q.id}`);
@@ -2392,8 +2478,8 @@
       const btns = document.createElement('div');
       btns.className = 'tbwd-item-btns';
       btns.append(
-        miniBtn('Iniciar', b => void controlDownload('queued', q.id, 'start', b), 'primary'),
-        miniBtn('Remover', b => void controlDownload('queued', q.id, 'delete', b), 'danger')
+        miniBtn('Iniciar', b => void controlDownload('queued', q.id, 'start', b), 'success', 'play'),
+        miniBtn('Remover', b => void controlDownload('queued', q.id, 'delete', b), 'danger', 'trash')
       );
       card.append(top, btns);
       return card;
@@ -2436,20 +2522,20 @@
     const hasKey = !!keyNow();
     const badgeCount = liveActive.length + queuedItems.length;
     const dlTabText = badgeCount > 0 ? `Downloads (${badgeCount})` : 'Downloads';
-    if (panelTabBtns.downloads.textContent !== dlTabText) panelTabBtns.downloads.textContent = dlTabText;
+    setBtnText(panelTabBtns.downloads, dlTabText);
     if (activeTab === 'downloads') {
       renderAccountBar();
       if (panelDetail.textContent !== detail) panelDetail.textContent = detail;
       const primaryLabel = hasKey ? 'Verificar e atualizar' : 'Configurar API key';
-      if (panelPrimaryBtn.textContent !== primaryLabel) panelPrimaryBtn.textContent = primaryLabel;
+      setBtnText(panelPrimaryBtn, primaryLabel);
       const pauseLabel = paused() ? 'Retomar' : 'Pausar';
-      if (panelPause.textContent !== pauseLabel) panelPause.textContent = pauseLabel;
+      setBtnText(panelPause, pauseLabel);
       if (panelPause.hidden !== !hasKey) panelPause.hidden = !hasKey;
       renderPanelSections();
     }
     if (panelSearchBox.hidden !== !hasKey) panelSearchBox.hidden = !hasKey;
     if (panelSearchNoKey.hidden !== hasKey) panelSearchNoKey.hidden = hasKey;
-    if (panelEventsBtn.hidden !== !hasKey) panelEventsBtn.hidden = !hasKey;
+    if (panelEventsAcc && panelEventsAcc.hidden !== !hasKey) panelEventsAcc.hidden = !hasKey;
     if (!hasKey && openOptBox === 'events') closeOptionBoxes();
     if (openOptBox === 'diag') {
       const diagTxt = diagnosticsText();
@@ -2494,7 +2580,7 @@
   async function copyDiagnostics() {
     const text = diagnosticsText();
     if (await copyText(text)) {
-      panelCopy.textContent = 'Copiado';
+      setBtnText(panelCopy, 'Copiado');
       return;
     }
     // Sem permissão de área de transferência: seleciona o texto para cópia manual.
@@ -2503,7 +2589,7 @@
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(range);
-    panelCopy.textContent = 'Texto selecionado';
+    setBtnText(panelCopy, 'Texto selecionado');
   }
 
   // ------------------------------------------------------------ Configuração
@@ -2699,6 +2785,11 @@
     const z = IS_DMM ? 40 : 2147483646;
     const style = document.createElement('style');
     style.textContent = `
+      @keyframes tbwd-spin { to { transform:rotate(360deg); } }
+      @keyframes tbwd-slide-up {
+        from { opacity:0; transform:translateY(8px); }
+        to { opacity:1; transform:translateY(0); }
+      }
       #tbwd-control {
         box-sizing:border-box; appearance:none; -webkit-appearance:none;
         position:fixed; margin:0; padding:0; width:36px; height:36px;
@@ -2713,169 +2804,238 @@
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
       #tbwd-control:active { transform:scale(.95); }
-      #tbwd-control::before {
-        content:''; position:absolute; inset:-4px; border-radius:9999px;
-      }
+      #tbwd-control::before { content:''; position:absolute; inset:-4px; border-radius:9999px; }
       #tbwd-control .tbwd-label {
         display:grid; place-items:center; color:inherit; font:inherit;
         pointer-events:none; font-variant-numeric:tabular-nums;
       }
-      #tbwd-control[data-state="pending"] { color:#f3f4f6; }
-      #tbwd-control[data-state="busy"] { background:rgb(22 78 99 / .5); color:#22d3ee; border-color:rgb(6 182 212 / .4); }
+      #tbwd-control[data-state="pending"] { color:#f3f4f6; border-color:rgb(99 102 241 / .65); }
+      #tbwd-control[data-state="busy"] { background:rgb(22 78 99 / .5); color:#22d3ee; border-color:rgb(6 182 212 / .45); }
+      #tbwd-control[data-state="busy"] svg { animation:tbwd-spin 1s linear infinite; }
       #tbwd-control[data-state="success"] { color:#4ade80; }
-      #tbwd-control[data-state="warning"] { background:rgb(113 63 18 / .5); color:#facc15; border-color:rgb(234 179 8 / .4); }
-      #tbwd-control[data-state="error"] { background:rgb(127 29 29 / .5); color:#f87171; border-color:rgb(239 68 68 / .4); }
+      #tbwd-control[data-state="warning"] { background:rgb(113 63 18 / .5); color:#facc15; border-color:rgb(234 179 8 / .45); }
+      #tbwd-control[data-state="error"] { background:rgb(127 29 29 / .5); color:#f87171; border-color:rgb(239 68 68 / .45); }
       #tbwd-control[data-digits="many"] { font-size:10px; }
-      #tbwd-control:focus-visible { outline:2px solid #22d3ee; outline-offset:4px; }
+      #tbwd-control:focus-visible { outline:2px solid #22d3ee; outline-offset:3px; }
+      @media(prefers-reduced-motion:reduce) {
+        #tbwd-control[data-state="busy"] svg { animation:none; }
+      }
       @media(hover:hover) {
         #tbwd-control:hover { background:rgb(55 65 81 / .5); border-color:rgb(107 114 128 / .7); color:#e5e7eb; }
         #tbwd-control[data-state="busy"]:hover { background:rgb(21 94 117 / .5); color:#67e8f9; }
         #tbwd-control[data-state="warning"]:hover { background:rgb(133 77 14 / .5); }
         #tbwd-control[data-state="error"]:hover { background:rgb(153 27 27 / .5); }
       }
-      @keyframes tbwd-slide-up {
-        from { opacity:0; transform:translateY(8px); }
-        to { opacity:1; transform:translateY(0); }
-      }
       #tbwd-panel {
         box-sizing:border-box; position:fixed; margin:0; padding:0;
         width:min(344px, calc(100vw - 16px)); max-height:76vh; overflow:hidden;
         display:flex; flex-direction:column;
-        border:1px solid #374151; border-radius:12px; background:#111827;
+        border:1px solid rgb(75 85 99 / .6); border-radius:12px;
+        background:rgb(17 24 39 / .78);
+        backdrop-filter:blur(14px) saturate(135%); -webkit-backdrop-filter:blur(14px) saturate(135%);
         color:#e5e7eb; font:13px/1.4 ui-sans-serif,system-ui,sans-serif;
-        text-align:left; box-shadow:0 25px 50px -12px rgb(0 0 0 / .25); z-index:${z};
+        text-align:left; box-shadow:0 25px 50px -12px rgb(0 0 0 / .55); z-index:${z};
         animation:tbwd-slide-up 180ms cubic-bezier(.34,1.56,.64,1);
       }
       #tbwd-panel .tbwd-header {
         flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px;
-        padding:10px 12px; border-bottom:1px solid #374151;
+        padding:9px 12px; border-bottom:1px solid rgb(55 65 81 / .65);
       }
-      #tbwd-panel .tbwd-title { font-size:14px; font-weight:700; color:#fff; margin:0; }
+      #tbwd-panel .tbwd-head-main { display:flex; align-items:center; gap:7px; min-width:0; }
+      #tbwd-panel .tbwd-dot { width:8px; height:8px; border-radius:9999px; flex:0 0 auto; background:#6b7280; }
+      #tbwd-panel .tbwd-dot[data-state="busy"] { background:#22d3ee; box-shadow:0 0 8px rgb(34 211 238 / .55); }
+      #tbwd-panel .tbwd-dot[data-state="pending"] { background:#818cf8; }
+      #tbwd-panel .tbwd-dot[data-state="success"] { background:#4ade80; }
+      #tbwd-panel .tbwd-dot[data-state="warning"] { background:#facc15; }
+      #tbwd-panel .tbwd-dot[data-state="error"] { background:#f87171; }
+      #tbwd-panel .tbwd-title {
+        font-size:13.5px; font-weight:700; color:#fff; margin:0;
+        white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+      }
       #tbwd-panel .tbwd-close {
-        box-sizing:border-box; appearance:none; -webkit-appearance:none;
-        margin:0; padding:4px; border:0; border-radius:4px; background:transparent;
-        color:#9ca3af; display:grid; place-items:center; cursor:pointer;
-        transition:transform 75ms, color 150ms, background-color 150ms;
+        box-sizing:border-box; appearance:none; -webkit-appearance:none; flex:0 0 auto;
+        margin:0; padding:4px; border:1px solid rgb(75 85 99 / .7); border-radius:6px;
+        background:rgb(31 41 55 / .55); color:#d1d5db; display:grid; place-items:center; cursor:pointer;
+        transition:transform 75ms, color 150ms, background-color 150ms, border-color 150ms;
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
       #tbwd-panel .tbwd-close:active { transform:scale(.98); }
       #tbwd-panel .tbwd-close:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
-      @media(hover:hover) { #tbwd-panel .tbwd-close:hover { color:#e5e7eb; background:#1f2937; } }
-      #tbwd-panel .tbwd-body { flex:1 1 auto; min-height:0; padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+      @media(hover:hover) { #tbwd-panel .tbwd-close:hover { color:#fff; background:rgb(55 65 81 / .7); } }
       #tbwd-panel .tbwd-tabs {
         flex:0 0 auto; display:grid; grid-template-columns:repeat(3, 1fr); gap:4px;
-        padding:6px 10px; border-bottom:1px solid #374151; background:#0f172a;
+        padding:6px 10px 0; border-bottom:1px solid rgb(55 65 81 / .75); background:transparent;
       }
       #tbwd-panel .tbwd-tab {
-        box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0; padding:6px 4px;
-        border:1px solid transparent; border-radius:6px; background:transparent; color:#9ca3af;
-        font:600 12px/1.2 ui-sans-serif,system-ui,sans-serif; text-align:center; cursor:pointer;
-        white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+        box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0; padding:6px 4px 7px;
+        display:inline-flex; align-items:center; justify-content:center; gap:5px;
+        border:1px solid transparent; border-bottom:0; border-radius:6px 6px 0 0;
+        background:transparent; color:#9ca3af; font:600 12px/1.2 ui-sans-serif,system-ui,sans-serif;
+        cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
         touch-action:manipulation; -webkit-tap-highlight-color:transparent;
         transition:background-color 120ms, color 120ms, border-color 120ms;
       }
+      #tbwd-panel .tbwd-tab svg, #tbwd-panel .tbwd-action svg, #tbwd-panel .tbwd-mini svg { flex:0 0 auto; pointer-events:none; }
       #tbwd-panel .tbwd-tab[aria-selected="true"] {
-        border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .45); color:#67e8f9;
+        border-color:rgb(75 85 99 / .75); background:rgb(31 41 55 / .72); color:#fff;
+        box-shadow:inset 0 2px 0 #22d3ee;
       }
+      #tbwd-panel .tbwd-tab[aria-selected="true"] svg { color:#22d3ee; }
       #tbwd-panel .tbwd-tab:focus-visible { outline:2px solid #22d3ee; outline-offset:1px; }
-      @media(hover:hover) { #tbwd-panel .tbwd-tab:not([aria-selected="true"]):hover { background:#1f2937; color:#e5e7eb; } }
-      #tbwd-panel .tbwd-detail {
-        margin:0 0 8px; font-size:12px; color:#9ca3af; white-space:pre-wrap; overflow-wrap:anywhere;
+      @media(hover:hover) { #tbwd-panel .tbwd-tab:not([aria-selected="true"]):hover { background:rgb(31 41 55 / .4); color:#e5e7eb; } }
+      #tbwd-panel .tbwd-body {
+        flex:1 1 auto; min-height:0; padding:10px 12px 12px;
+        overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
       }
+      #tbwd-panel .tbwd-detail {
+        margin:0 0 8px; padding:6px 9px; border:1px solid rgb(55 65 81 / .65); border-radius:6px;
+        background:rgb(31 41 55 / .46); font-size:11.5px; color:#d1d5db;
+        white-space:pre-wrap; overflow-wrap:anywhere;
+      }
+      #tbwd-panel .tbwd-detail[data-tone="info"] { border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .28); color:#cffafe; }
+      #tbwd-panel .tbwd-detail[data-tone="ok"] { border-color:rgb(74 222 128 / .45); background:rgb(20 83 45 / .28); color:#bbf7d0; }
+      #tbwd-panel .tbwd-detail[data-tone="warn"] { border-color:rgb(234 179 8 / .5); background:rgb(113 63 18 / .28); color:#fef08a; }
+      #tbwd-panel .tbwd-detail[data-tone="danger"] { border-color:rgb(239 68 68 / .5); background:rgb(127 29 29 / .3); color:#fecaca; }
       #tbwd-panel .tbwd-quick-bar { display:grid; grid-template-columns:1fr auto; gap:6px; margin:0 0 10px; }
       #tbwd-panel .tbwd-actions { display:grid; gap:6px; }
       #tbwd-panel .tbwd-action {
         box-sizing:border-box; appearance:none; -webkit-appearance:none; width:100%;
-        margin:0; padding:8px 10px; border:1px solid #374151; border-radius:6px;
-        background:#1f2937; color:#e5e7eb; font:500 13px/1.3 ui-sans-serif,system-ui,sans-serif;
+        display:inline-flex; align-items:center; gap:7px; min-height:34px;
+        margin:0; padding:7px 10px; border:1px solid rgb(75 85 99 / .55); border-radius:6px;
+        background:rgb(31 41 55 / .55); color:#e5e7eb; font:500 12.5px/1.3 ui-sans-serif,system-ui,sans-serif;
         text-align:left; cursor:pointer; touch-action:manipulation;
         transition:transform 75ms, background-color 150ms, border-color 150ms, color 150ms;
         -webkit-tap-highlight-color:transparent;
       }
       #tbwd-panel .tbwd-action:active { transform:scale(.98); }
       #tbwd-panel .tbwd-action-primary {
-        border-color:rgb(6 182 212 / .5); background:rgb(22 78 99 / .5); color:#67e8f9; font-weight:600;
+        border-color:rgb(6 182 212 / .55); background:rgb(22 78 99 / .46); color:#67e8f9; font-weight:600;
       }
       #tbwd-panel .tbwd-action-danger {
-        border-color:rgb(239 68 68 / .4); background:rgb(127 29 29 / .3); color:#fca5a5;
+        border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .3); color:#fca5a5;
       }
       #tbwd-panel .tbwd-action:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       @media(hover:hover) {
-        #tbwd-panel .tbwd-action:hover { background:#374151; border-color:#4b5563; }
-        #tbwd-panel .tbwd-action-primary:hover { background:rgb(21 94 117 / .5); border-color:#06b6d4; color:#a5f3fc; }
+        #tbwd-panel .tbwd-action:hover { background:rgb(55 65 81 / .65); border-color:#6b7280; }
+        #tbwd-panel .tbwd-action-primary:hover { background:rgb(21 94 117 / .55); border-color:#06b6d4; color:#a5f3fc; }
         #tbwd-panel .tbwd-action-danger:hover { background:rgb(153 27 27 / .5); border-color:#ef4444; color:#fecaca; }
       }
+      #tbwd-panel .tbwd-acc { border:1px solid rgb(75 85 99 / .48); border-radius:8px; background:rgb(31 41 55 / .42); overflow:hidden; }
+      #tbwd-panel .tbwd-acc-head { border:0; border-radius:0; background:transparent; padding:9px 10px; font-weight:600; color:#f3f4f6; }
+      #tbwd-panel .tbwd-chev { margin-left:auto; color:#9ca3af; transform:rotate(-90deg); transition:transform 150ms, color 150ms; }
+      #tbwd-panel .tbwd-acc-head[aria-expanded="true"] .tbwd-chev { transform:rotate(0deg); color:#22d3ee; }
+      #tbwd-panel .tbwd-opt-sep { margin-top:4px; padding-top:8px; border-top:1px solid rgb(55 65 81 / .55); }
       #tbwd-panel .tbwd-diag pre {
-        margin:10px 0 6px; padding:8px; border:1px solid #374151; border-radius:6px;
-        background:#030712; color:#d1d5db; white-space:pre-wrap; overflow-wrap:anywhere;
+        margin:0 0 8px; padding:8px; border:1px solid rgb(55 65 81 / .65); border-radius:6px;
+        background:rgb(17 24 39 / .62); color:#d1d5db; white-space:pre-wrap; overflow-wrap:anywhere;
         font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
         user-select:text; -webkit-user-select:text;
       }
       #tbwd-panel .tbwd-account { display:flex; flex-wrap:wrap; gap:5px; margin:0 0 8px; }
       #tbwd-panel .tbwd-pill {
-        padding:2px 7px; border-radius:9999px; font-size:11px; font-weight:600; border:1px solid #374151;
-        background:#1f2937; color:#d1d5db;
+        padding:2px 8px; border-radius:9999px; font-size:11px; font-weight:600;
+        border:1px solid rgb(75 85 99 / .65); background:rgb(31 41 55 / .6); color:#d1d5db;
       }
-      #tbwd-panel .tbwd-pill-info { border-color:rgb(6 182 212 / .4); background:rgb(22 78 99 / .35); color:#67e8f9; }
-      #tbwd-panel .tbwd-pill-ok { border-color:rgb(74 222 128 / .35); background:rgb(20 83 45 / .35); color:#86efac; }
-      #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .45); background:rgb(113 63 18 / .35); color:#fde047; }
-      #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .35); color:#fca5a5; }
+      #tbwd-panel .tbwd-pill-info { border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .38); color:#67e8f9; }
+      #tbwd-panel .tbwd-pill-ok { border-color:rgb(74 222 128 / .4); background:rgb(20 83 45 / .38); color:#86efac; }
+      #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .48); background:rgb(113 63 18 / .38); color:#fde047; }
+      #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .48); background:rgb(127 29 29 / .38); color:#fca5a5; }
       #tbwd-panel .tbwd-sec { margin:0 0 10px; display:grid; gap:6px; }
       #tbwd-panel .tbwd-sec-list { display:grid; gap:6px; }
       #tbwd-panel .tbwd-sec-title { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
       #tbwd-panel .tbwd-item {
-        padding:7px 8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:5px;
+        padding:8px 9px; border:1px solid rgb(75 85 99 / .48); border-radius:8px;
+        background:rgb(31 41 55 / .46); display:grid; gap:6px;
       }
+      #tbwd-panel .tbwd-item-active { border-left:3px solid #06b6d4; }
+      #tbwd-panel .tbwd-item-queued { border-left:3px solid #f59e0b; }
+      #tbwd-panel .tbwd-item-ready { border-left:3px solid #22c55e; }
       #tbwd-panel .tbwd-item-top { display:flex; align-items:flex-start; gap:6px; }
       #tbwd-panel .tbwd-badge {
         flex:0 0 auto; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700;
-        background:#1f2937; border:1px solid #4b5563; color:#93c5fd;
+        background:rgb(55 65 81 / .85); border:1px solid #6b7280; color:#e5e7eb;
       }
+      #tbwd-panel .tbwd-badge[data-kind="torrents"] { background:#4f46e5; border-color:#6366f1; color:#fff; }
+      #tbwd-panel .tbwd-badge[data-kind="usenet"] { background:rgb(120 53 15 / .55); border-color:rgb(245 158 11 / .6); color:#fde68a; }
+      #tbwd-panel .tbwd-badge[data-kind="webdl"] { background:rgb(12 74 110 / .55); border-color:rgb(14 165 233 / .6); color:#bae6fd; }
       #tbwd-panel .tbwd-item-name {
         font-size:12px; font-weight:600; color:#f3f4f6; line-height:1.25;
         display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere;
       }
-      #tbwd-panel .tbwd-bar { height:4px; border-radius:9999px; background:#1f2937; overflow:hidden; }
-      #tbwd-panel .tbwd-bar-fill { height:100%; background:#22d3ee; transition:width 200ms; }
+      #tbwd-panel .tbwd-bar { height:5px; border-radius:9999px; background:rgb(55 65 81 / .75); overflow:hidden; }
+      #tbwd-panel .tbwd-bar-fill { height:100%; background:linear-gradient(90deg, #06b6d4, #22d3ee); transition:width 200ms; }
+      #tbwd-panel .tbwd-bar-fill[data-paused="1"] { background:#f59e0b; }
       #tbwd-panel .tbwd-item-meta { font-size:11px; color:#9ca3af; font-variant-numeric:tabular-nums; }
       #tbwd-panel .tbwd-item-btns { display:flex; flex-wrap:wrap; gap:5px; }
       #tbwd-panel .tbwd-mini {
-        appearance:none; -webkit-appearance:none; padding:3px 7px; border:1px solid #374151; border-radius:5px;
-        background:#1f2937; color:#e5e7eb; font:600 11px/1.2 ui-sans-serif,system-ui,sans-serif; cursor:pointer;
+        appearance:none; -webkit-appearance:none; display:inline-flex; align-items:center; justify-content:center; gap:4px;
+        min-height:26px; padding:3px 8px; border:1px solid rgb(75 85 99 / .65); border-radius:6px;
+        background:rgb(31 41 55 / .65); color:#e5e7eb; font:600 11px/1.2 ui-sans-serif,system-ui,sans-serif; cursor:pointer;
         touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+        transition:transform 75ms, background-color 150ms, border-color 150ms, color 150ms;
       }
+      #tbwd-panel .tbwd-mini:active { transform:scale(.98); }
       #tbwd-panel .tbwd-mini:disabled { opacity:.5; cursor:default; }
-      #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .5); background:rgb(22 78 99 / .5); color:#67e8f9; }
-      #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .4); background:rgb(127 29 29 / .3); color:#fca5a5; }
-      #tbwd-panel .tbwd-mi-box { margin:10px 0 0; padding:8px; border:1px solid #374151; border-radius:8px; background:#0f172a; display:grid; gap:6px; }
-      #tbwd-panel .tbwd-opt-panel { margin-top:0; }
+      #tbwd-panel .tbwd-mini-watch { border-color:rgb(20 184 166 / .75); background:rgb(19 78 74 / .45); color:#ccfbf1; }
+      #tbwd-panel .tbwd-mini-link { border-color:rgb(14 165 233 / .65); background:rgb(12 74 110 / .4); color:#e0f2fe; }
+      #tbwd-panel .tbwd-mini-mi { border-color:rgb(168 85 247 / .65); background:rgb(88 28 135 / .38); color:#f3e8ff; }
+      #tbwd-panel .tbwd-mini-mi[aria-pressed="true"] { background:#9333ea; border-color:#a855f7; color:#fff; }
+      #tbwd-panel .tbwd-mini-success { border-color:rgb(34 197 94 / .65); background:rgb(20 83 45 / .4); color:#dcfce7; }
+      #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .65); background:rgb(22 78 99 / .48); color:#cffafe; }
+      #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .6); background:rgb(127 29 29 / .38); color:#fee2e2; }
+      @media(hover:hover) {
+        #tbwd-panel .tbwd-mini:not(:disabled):hover { background:rgb(55 65 81 / .8); }
+        #tbwd-panel .tbwd-mini-watch:not(:disabled):hover { background:rgb(17 94 89 / .65); }
+        #tbwd-panel .tbwd-mini-link:not(:disabled):hover { background:rgb(7 89 133 / .6); }
+        #tbwd-panel .tbwd-mini-mi:not([aria-pressed="true"]):not(:disabled):hover { background:rgb(107 33 168 / .55); }
+        #tbwd-panel .tbwd-mini-success:not(:disabled):hover { background:rgb(22 101 52 / .6); }
+        #tbwd-panel .tbwd-mini-primary:not(:disabled):hover { background:rgb(21 94 117 / .65); }
+        #tbwd-panel .tbwd-mini-danger:not(:disabled):hover { background:rgb(153 27 27 / .55); }
+      }
+      #tbwd-panel .tbwd-card-box,
+      #tbwd-panel .tbwd-mi-box {
+        margin:10px 0 0; padding:8px 9px; border:1px solid rgb(75 85 99 / .48); border-radius:8px;
+        background:rgb(31 41 55 / .44); display:grid; gap:6px;
+      }
+      #tbwd-panel .tbwd-search-box { margin:0 0 10px; }
+      #tbwd-panel .tbwd-opt-panel {
+        margin:0; border:0; border-top:1px solid rgb(55 65 81 / .65); border-radius:0;
+        background:rgb(17 24 39 / .35); padding:9px 10px;
+      }
       #tbwd-panel .tbwd-mi-form { display:flex; gap:5px; }
       #tbwd-panel .tbwd-mi-input {
-        flex:1 1 auto; min-width:0; padding:4px 7px; border:1px solid #374151; border-radius:5px;
-        background:#030712; color:#f3f4f6; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
+        flex:1 1 auto; min-width:0; padding:5px 8px; border:1px solid rgb(75 85 99 / .65); border-radius:6px;
+        background:rgb(31 41 55 / .75); color:#f3f4f6; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
+      }
+      #tbwd-panel .tbwd-mi-input:focus {
+        border-color:#06b6d4; box-shadow:0 0 0 1px #06b6d4; outline:none; background:rgb(31 41 55 / .92);
       }
       @media(hover:none) and (pointer:coarse) {
         #tbwd-panel .tbwd-mi-input { font-size:16px; padding:6px 8px; }
+        #tbwd-panel .tbwd-mini { min-height:32px; padding:5px 9px; font-size:12px; }
       }
-      #tbwd-panel .tbwd-mi-result { font-size:11px; color:#d1d5db; display:grid; gap:3px; padding-top:4px; border-top:1px solid #1f2937; }
-      #tbwd-panel .tbwd-mi-result:empty { display:none; padding-top:0; border-top:0; }
+      #tbwd-panel .tbwd-mi-result {
+        font-size:11px; color:#d1d5db; display:grid; gap:3px; padding:6px 8px;
+        border:1px solid rgb(55 65 81 / .6); border-radius:6px; background:rgb(17 24 39 / .52);
+      }
+      #tbwd-panel .tbwd-mi-result:empty { display:none; padding:0; border:0; }
       #tbwd-panel .tbwd-mi-row { overflow-wrap:anywhere; }
-      #tbwd-panel .tbwd-mi-pt { color:#86efac; }
+      #tbwd-panel .tbwd-mi-row strong { color:#9ca3af; font-weight:600; }
+      #tbwd-panel .tbwd-mi-pt { color:#86efac; background:rgb(20 83 45 / .28); border-radius:4px; padding:1px 5px; }
       #tbwd-panel .tbwd-mi-msg { color:#9ca3af; }
-      #tbwd-panel .tbwd-infuse-bar { display:flex; align-items:center; gap:5px; padding-top:4px; border-top:1px solid #1f2937; }
+      #tbwd-panel .tbwd-infuse-bar { display:flex; align-items:center; gap:5px; padding-top:5px; border-top:1px solid rgb(55 65 81 / .55); }
       #tbwd-panel .tbwd-infuse-link {
         flex:1 1 auto; text-decoration:none; text-align:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       }
-      #tbwd-panel .tbwd-search-box { margin:0 0 10px; display:grid; gap:6px; }
       #tbwd-panel .tbwd-pref-hint { font-size:11px; color:#fde047; line-height:1.3; }
       #tbwd-panel .tbwd-search-out { display:grid; gap:6px; }
       #tbwd-panel .tbwd-search-out:empty { display:none; }
-      #tbwd-panel .tbwd-files { display:grid; gap:4px; padding-top:5px; border-top:1px solid #1f2937; }
+      #tbwd-panel .tbwd-files { display:grid; gap:4px; padding-top:5px; border-top:1px solid rgb(55 65 81 / .55); }
       #tbwd-panel .tbwd-file-row { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:11px; }
       #tbwd-panel .tbwd-file-name { color:#d1d5db; overflow-wrap:anywhere; flex:1 1 auto; }
       #tbwd-panel .tbwd-file-acts { display:flex; gap:4px; flex:0 0 auto; }
       #tbwd-panel .tbwd-ev-list { display:grid; gap:6px; }
-      #tbwd-panel .tbwd-ev-row { padding-top:5px; border-top:1px solid #1f2937; display:grid; gap:2px; font-size:11px; }
+      #tbwd-panel .tbwd-ev-row { padding-top:5px; border-top:1px solid rgb(55 65 81 / .55); display:grid; gap:2px; font-size:11px; }
       #tbwd-panel .tbwd-ev-head { display:flex; align-items:center; justify-content:space-between; gap:6px; color:#f3f4f6; }
       #tbwd-panel .tbwd-ev-meta { display:inline-flex; align-items:center; gap:4px; color:#9ca3af; font-size:10px; flex:0 0 auto; }
       #tbwd-panel .tbwd-pref-row { display:grid; grid-template-columns:110px 1fr; align-items:center; gap:6px; font-size:11px; color:#d1d5db; }
@@ -3817,9 +3977,10 @@
     closeFilterMenu();
     const state = sharedFilterState;
     const items = [];
-    const item = (text, checked, handler) => {
+    const item = (text, checked, handler, cls = '') => {
       const b = document.createElement('button');
       b.type = 'button';
+      if (cls) b.className = cls;
       b.setAttribute('role', 'menuitemradio');
       b.setAttribute('aria-checked', checked ? 'true' : 'false');
       const label = document.createElement('span');
@@ -3837,18 +3998,22 @@
         commitFilter(active ? { fmt: null, tier: null, hdr: now.hdr } : { fmt, tier, hdr: now.hdr });
       });
     }
-    if (state.fmt === fmt) item('Limpar filtro', false, () => commitFilter({ fmt: null, tier: null, hdr: sharedFilterState.hdr }));
+    if (state.fmt === fmt) item('Limpar filtro', false, () => commitFilter({ fmt: null, tier: null, hdr: sharedFilterState.hdr }), 'tbwd-menu-clear');
+    fMenu.dataset.tbwdTone = fmt;
     fMenu.replaceChildren(...items);
     fMenu.hidden = false;
     fMenuFor = fmt;
     chip.setAttribute('aria-expanded', 'true');
     const rect = chip.getBoundingClientRect();
     const width = fMenu.offsetWidth, height = fMenu.offsetHeight;
-    const viewportW = document.documentElement.clientWidth || window.innerWidth;
-    const viewportH = document.documentElement.clientHeight || window.innerHeight;
-    const below = rect.bottom + 4 + height <= viewportH || rect.top - 4 - height < 0;
-    fMenu.style.left = `${Math.max(8, Math.min(Math.round(rect.left), viewportW - width - 8))}px`;
-    fMenu.style.top = `${Math.round(below ? rect.bottom + 4 : rect.top - height - 4)}px`;
+    const vp = viewportMetrics();
+    const minLeft = Math.round(vp.left + 8);
+    const maxLeft = Math.max(minLeft, Math.round(vp.left + vp.width - width - 8));
+    const minTop = Math.round(vp.top + 8);
+    const maxTop = Math.max(minTop, Math.round(vp.top + vp.height - height - 8));
+    const below = rect.bottom + 4 + height <= vp.top + vp.height || rect.top - 4 - height < vp.top;
+    fMenu.style.left = `${Math.max(minLeft, Math.min(Math.round(rect.left), maxLeft))}px`;
+    fMenu.style.top = `${Math.max(minTop, Math.min(Math.round(below ? rect.bottom + 4 : rect.top - height - 4), maxTop))}px`;
   }
   function makeFilterChip(tone, title, handler, hasMenu) {
     const chip = document.createElement('button');
@@ -4110,42 +4275,48 @@
         box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0;
         display:inline-flex; align-items:center; justify-content:center;
         min-height:2rem; border-radius:.375rem; border:1px solid transparent; padding:2px 8px;
-        font:400 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
+        font:500 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
         user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
         transition:transform 75ms, background-color 150ms, color 150ms, border-color 150ms;
       }
       .tbwd-chip:active { transform:scale(.98); }
       .tbwd-chip:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
-      .tbwd-chip[data-tbwd-tone="web"] { border-color:#06b6d4; background:rgb(22 78 99 / .3); color:#cffafe; }
-      .tbwd-chip[data-tbwd-tone="remux"] { border-color:#f59e0b; background:rgb(120 53 15 / .3); color:#fef3c7; }
-      .tbwd-chip[data-tbwd-tone="dv"] { border-color:#a855f7; background:rgb(88 28 135 / .3); color:#f3e8ff; }
-      .tbwd-chip[data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:rgb(136 19 55 / .3); color:#ffe4e6; }
+      .tbwd-chip[data-tbwd-tone="web"] { border-color:#06b6d4; background:rgb(22 78 99 / .25); color:#cffafe; }
+      .tbwd-chip[data-tbwd-tone="remux"] { border-color:#f59e0b; background:rgb(120 53 15 / .25); color:#fef3c7; }
+      .tbwd-chip[data-tbwd-tone="dv"] { border-color:#a855f7; background:rgb(88 28 135 / .25); color:#f3e8ff; }
+      .tbwd-chip[data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:rgb(136 19 55 / .25); color:#ffe4e6; }
       @media(hover:hover) {
-        .tbwd-chip[data-tbwd-tone="web"]:hover { background:rgb(21 94 117 / .5); }
-        .tbwd-chip[data-tbwd-tone="remux"]:hover { background:rgb(146 64 14 / .5); }
-        .tbwd-chip[data-tbwd-tone="dv"]:hover { background:rgb(107 33 168 / .5); }
-        .tbwd-chip[data-tbwd-tone="hdr10p"]:hover { background:rgb(159 18 57 / .5); }
+        .tbwd-chip[data-tbwd-tone="web"]:hover { background:rgb(21 94 117 / .45); }
+        .tbwd-chip[data-tbwd-tone="remux"]:hover { background:rgb(146 64 14 / .45); }
+        .tbwd-chip[data-tbwd-tone="dv"]:hover { background:rgb(107 33 168 / .45); }
+        .tbwd-chip[data-tbwd-tone="hdr10p"]:hover { background:rgb(159 18 57 / .45); }
       }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="web"] { border-color:#22d3ee; background:#22d3ee; color:#000; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="remux"] { border-color:#f59e0b; background:#f59e0b; color:#000; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="dv"] { border-color:#a855f7; background:#a855f7; color:#fff; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:#f43f5e; color:#fff; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="web"] { border-color:#22d3ee; background:#22d3ee; color:#000; font-weight:600; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="remux"] { border-color:#f59e0b; background:#f59e0b; color:#000; font-weight:600; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="dv"] { border-color:#a855f7; background:#a855f7; color:#fff; font-weight:600; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:#f43f5e; color:#fff; font-weight:600; }
       #tbwd-filter-menu {
-        box-sizing:border-box; position:fixed; z-index:50; margin:0; padding:4px; min-width:150px;
-        max-width:calc(100vw - 16px); display:grid; gap:2px; border:1px solid #374151; border-radius:8px;
-        background:#111827; color:#e5e7eb; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
-        box-shadow:0 10px 15px -3px rgb(0 0 0 / .4);
+        box-sizing:border-box; position:fixed; z-index:50; margin:0; padding:4px; min-width:156px;
+        max-width:calc(100vw - 16px); display:grid; gap:2px; border:1px solid rgb(75 85 99 / .65); border-radius:8px;
+        background:rgb(17 24 39 / .84); backdrop-filter:blur(12px) saturate(135%); -webkit-backdrop-filter:blur(12px) saturate(135%);
+        color:#e5e7eb; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
+        box-shadow:0 20px 25px -5px rgb(0 0 0 / .45);
       }
       #tbwd-filter-menu[hidden] { display:none; }
       #tbwd-filter-menu button {
-        appearance:none; -webkit-appearance:none; margin:0; padding:7px 10px; border:0; border-radius:4px;
+        appearance:none; -webkit-appearance:none; margin:0; min-height:32px; padding:6px 10px; border:1px solid transparent; border-radius:6px;
         background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer;
-        display:flex; justify-content:space-between; gap:12px; touch-action:manipulation;
-        -webkit-tap-highlight-color:transparent;
+        display:flex; align-items:center; justify-content:space-between; gap:12px; touch-action:manipulation;
+        -webkit-tap-highlight-color:transparent; transition:background-color 120ms, color 120ms;
       }
-      #tbwd-filter-menu button[aria-checked="true"] { background:#1f2937; color:#fff; font-weight:600; }
+      #tbwd-filter-menu button[aria-checked="true"] { background:rgb(31 41 55 / .8); color:#fff; font-weight:600; }
+      #tbwd-filter-menu[data-tbwd-tone="web"] button[aria-checked="true"] { border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .55); color:#cffafe; }
+      #tbwd-filter-menu[data-tbwd-tone="remux"] button[aria-checked="true"] { border-color:rgb(245 158 11 / .45); background:rgb(120 53 15 / .55); color:#fef3c7; }
+      #tbwd-filter-menu button.tbwd-menu-clear {
+        margin-top:2px; border-top:1px solid rgb(55 65 81 / .7); border-top-left-radius:0; border-top-right-radius:0; color:#fca5a5;
+      }
       #tbwd-filter-menu button:focus-visible { outline:2px solid #22d3ee; outline-offset:-2px; }
-      @media(hover:hover) { #tbwd-filter-menu button:hover { background:#374151; } }
+      @media(hover:hover) { #tbwd-filter-menu button:hover { background:rgb(55 65 81 / .75); } }
     `;
     (document.head || document.documentElement).appendChild(style);
     const queue = () => {
