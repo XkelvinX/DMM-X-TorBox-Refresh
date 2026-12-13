@@ -1,4 +1,4 @@
-# DMM X TorBox Auto Refresh
+# DMM × TorBox Enhanced
 
 A lightweight, privacy-focused userscript for **Debrid Media Manager (DMM)** and **TorBox** that adds native **TRaSH Guides** (`WEB-DL ▾`, `Remux ▾`), **Dolby Vision**, and **HDR10+** filter chips synchronized across DMM's **Torrents** and **Usenet** tabs, monitors Torrents, Usenet & WebDL downloads with live controls, queue management, 1-tap **Infuse** playback and on-demand DMM **MediaInfo**, and automatically refreshes your TorBox WebDAV server as soon as new media files become available for **Infuse**, **VidHub**, or any WebDAV player.
 
@@ -8,7 +8,7 @@ Built specifically for **iOS Safari (wBlock)** and desktop userscript managers (
 
 ## 🚀 1-Click Install
 
-**[👉 Install DMM X TorBox Auto Refresh (`DMMTorBox-Refresh.user.js`)](https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js)**
+**[👉 Install DMM × TorBox Enhanced (`DMMTorBox-Refresh.user.js`)](https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js)**
 
 ---
 
