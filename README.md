@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./icon.svg" width="84" height="84" alt="DMM × TorBox Enhanced icon">
+</p>
+
 # DMM × TorBox Enhanced
 
 A lightweight, privacy-focused userscript for **Debrid Media Manager (DMM)** and **TorBox** that adds native **TRaSH Guides** (`WEB-DL ▾`, `Remux ▾`), **Dolby Vision**, and **HDR10+** filter chips synchronized across DMM's **Torrents** and **Usenet** tabs, monitors Torrents, Usenet & WebDL downloads with live controls, queue management, 1-tap **Infuse** playback and on-demand DMM **MediaInfo**, and automatically refreshes your TorBox WebDAV server as soon as new media files become available for **Infuse**, **VidHub**, or any WebDAV player.
@@ -57,8 +61,8 @@ Built specifically for **iOS Safari (wBlock)** and desktop userscript managers (
 | Indicator | State | Meaning |
 | :--- | :--- | :--- |
 | **`+` (Gear/Cross)** | **Configure** | No TorBox API key found yet. Tap to configure or log into TorBox in DMM. |
-| **Cloud (Gray)** | **Monitoring** | Active and synced. No pending downloads waiting for WebDAV refresh. |
-| **Cloud (Cyan)** | **Busy / Checking** | Checking TorBox lists or refreshing WebDAV. |
+| **Cloud-Prism (Gray)** | **Monitoring** | Active and synced. No pending downloads waiting for WebDAV refresh. |
+| **Spinning Refresh (Cyan)** | **Busy / Checking** | Checking TorBox lists or refreshing WebDAV. |
 | **`1`, `3+`, `?` (White)** | **Pending** | Number of known files currently downloading/processing on TorBox (`+` or `?` means file list is still being enumerated). |
 | **`OK` (Green)** | **Synced** | WebDAV was just refreshed after new files became ready (shown for 6 seconds). |
 | **Clock (Gray)** | **Waiting / Other Tab** | Respecting the 10s WebDAV cooldown, API rate limit, or another open tab is handling polling. |

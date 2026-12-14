@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="25%" cy="15%" r="90%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="g" x1="2" y1="4" x2="22" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.3" y="0.3" width="23.4" height="23.4" rx="5.2" fill="url(#bg)"/>
+  <rect x="0.3" y="0.3" width="23.4" height="23.4" rx="5.2" fill="url(#glow)"/>
+  <rect x="0.3" y="0.3" width="23.4" height="23.4" rx="5.2" stroke="rgba(255,255,255,0.12)" stroke-width="0.6"/>
+  <g transform="translate(2.4 2.4) scale(0.8)" stroke="url(#g)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 18A4.2 4.2 0 0 1 5.91 9.6A6.1 6.1 0 0 1 18.09 9.6A4.2 4.2 0 0 1 18 18" stroke-width="1.85"/>
+    <path d="M12 12.1 15.46 14.1 12 16.1 8.54 14.1Z" fill="url(#g)" fill-opacity="0.32" stroke="none"/>
+    <path d="M12 12.1 15.46 14.1v4L12 20.1l-3.46-2v-4Z" stroke-width="1.6"/>
+    <path d="M8.54 14.1 12 16.1l3.46-2" stroke-width="1.45"/>
+    <path d="M12 16.1v4" stroke-width="1.45"/>
+  </g>
+</svg>
