@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM × TorBox Enhanced
 // @namespace    kelvin.torbox.webdav
-// @version      1.0.2
+// @version      1.0.3
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -45,6 +45,17 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 1.0.3:
+ *   - Reduz o ruído cromático dentro do painel flutuante e no vidro fosco sobre os cards do DMM:
+ *     * Reduz a saturação do backdrop-filter de saturate(125%) para saturate(85%) em #tbwd-panel e
+ *       #tbwd-filter-menu, suavizando as cores nativas que atravessam a transparência.
+ *     * Adota estrutura neutra monocromática (emblema do cabeçalho, filetes laterais removidos,
+ *       pílulas de conta normais, status em repouso, badges de serviço e botões secundários
+ *       Reanunciar, Link, MI inativo e Excluir/Remover).
+ *     * Reserva cor apenas para ações principais (Verificar e atualizar, Infuse, Iniciar,
+ *       Buscar/Ver/Salvar), MI aberto (aria-pressed="true"), barra de progresso, destaque PT-BR
+ *       no MediaInfo, ponto de status e avisos/erros reais.
  *
  * 1.0.2:
  *   - Alinha integralmente ao DMM atual (18/12/2026, main b1d38e4):
@@ -290,7 +301,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.0.2';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.0.3';
   const SCRIPT_TITLE = 'DMM × TorBox Enhanced';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -2277,7 +2288,7 @@
     lastAccountSig = sig;
     panelAccount.replaceChildren(...pills.map(p => {
       const s = document.createElement('span');
-      s.className = `tbwd-pill tbwd-pill-${p.tone}`;
+      s.className = p.tone === 'warn' || p.tone === 'danger' ? `tbwd-pill tbwd-pill-${p.tone}` : 'tbwd-pill';
       s.textContent = p.text;
       return s;
     }));
@@ -2325,12 +2336,11 @@
   }
   function renderReadyCard(item, allowNonReady = false, precomputedVideos = null) {
     const card = document.createElement('div');
-    card.className = allowNonReady && !item.ready ? 'tbwd-item tbwd-item-active' : 'tbwd-item tbwd-item-ready';
+    card.className = 'tbwd-item';
     const top = document.createElement('div');
     top.className = 'tbwd-item-top';
     const badge = document.createElement('span');
     badge.className = 'tbwd-badge';
-    badge.dataset.kind = item.kind;
     badge.textContent = KIND_BADGE[item.kind] || item.kind;
     const name = document.createElement('span');
     name.className = 'tbwd-item-name';
@@ -2365,7 +2375,7 @@
         fActs.className = 'tbwd-file-acts';
         fActs.append(
           miniBtn('▶', b => void openInInfuse(item, b, f, card), 'watch'),
-          miniBtn('Link', b => void copyDirectLink(item, b, f), 'link', 'link')
+          miniBtn('Link', b => void copyDirectLink(item, b, f), '', 'link')
         );
         fRow.append(fName, fActs);
         return fRow;
@@ -2389,7 +2399,7 @@
     } else if (videos.length === 1) {
       btns.append(
         miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'watch'),
-        miniBtn('Link', b => void copyDirectLink(item, b, videos[0]), 'link', 'link')
+        miniBtn('Link', b => void copyDirectLink(item, b, videos[0]), '', 'link')
       );
     }
     const canDmm = IS_DMM && item.kind === 'torrents' && HASH40_RE.test(item.hash);
@@ -2421,7 +2431,7 @@
     const nodes = [];
     if (item.kind === 'torrents') {
       if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b), 'success', 'play'));
-      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b), 'primary', 'refresh'));
+      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b), '', 'refresh'));
       if (IS_DMM && HASH40_RE.test(item.hash)) nodes.push(buildItemMediaButton(item, entry.card, false));
     } else if (item.kind === 'usenet') {
       const isPaused = /paused|stopped/.test(st);
@@ -2458,12 +2468,11 @@
       let entry = activeCardMap.get(key);
       if (!entry) {
         const card = document.createElement('div');
-        card.className = 'tbwd-item tbwd-item-active';
+        card.className = 'tbwd-item';
         const top = document.createElement('div');
         top.className = 'tbwd-item-top';
         const badge = document.createElement('span');
         badge.className = 'tbwd-badge';
-        badge.dataset.kind = item.kind;
         badge.textContent = KIND_BADGE[item.kind] || item.kind;
         const nameEl = document.createElement('span');
         nameEl.className = 'tbwd-item-name';
@@ -2516,13 +2525,12 @@
     secQueuedTitle.textContent = `Na fila (${queuedItems.length})`;
     secQueuedList.replaceChildren(...slice.map(q => {
       const card = document.createElement('div');
-      card.className = 'tbwd-item tbwd-item-queued';
+      card.className = 'tbwd-item';
       const top = document.createElement('div');
       top.className = 'tbwd-item-top';
       const qKind = KIND_FROM_TYPE[q.type] || '';
       const badge = document.createElement('span');
       badge.className = 'tbwd-badge';
-      if (qKind) badge.dataset.kind = qKind;
       badge.textContent = KIND_BADGE[qKind] || String(q.type || 'Q').toUpperCase();
       const name = document.createElement('span');
       name.className = 'tbwd-item-name';
@@ -2885,7 +2893,7 @@
         display:flex; flex-direction:column;
         border:1px solid rgb(255 255 255 / .12); border-radius:12px;
         background:rgb(17 24 39 / .64);
-        backdrop-filter:blur(12px) saturate(125%); -webkit-backdrop-filter:blur(12px) saturate(125%);
+        backdrop-filter:blur(12px) saturate(85%); -webkit-backdrop-filter:blur(12px) saturate(85%);
         color:#e5e7eb; font:13px/1.4 ui-sans-serif,system-ui,sans-serif;
         text-align:left; box-shadow:0 25px 50px -12px rgb(0 0 0 / .6), inset 0 1px 0 rgb(255 255 255 / .08); z-index:${z};
         animation:tbwd-slide-up 180ms cubic-bezier(.34,1.56,.64,1);
@@ -2895,7 +2903,7 @@
         padding:9px 12px; border-bottom:1px solid rgb(255 255 255 / .11);
       }
       #tbwd-panel .tbwd-head-main { display:flex; align-items:center; gap:7px; min-width:0; }
-      #tbwd-panel .tbwd-brand { display:grid; place-items:center; flex:0 0 auto; color:#67e8f9; }
+      #tbwd-panel .tbwd-brand { display:grid; place-items:center; flex:0 0 auto; color:#e5e7eb; }
       #tbwd-panel .tbwd-dot { width:8px; height:8px; border-radius:9999px; flex:0 0 auto; background:#6b7280; }
       #tbwd-panel .tbwd-dot[data-state="busy"] { background:#22d3ee; box-shadow:0 0 8px rgb(34 211 238 / .55); }
       #tbwd-panel .tbwd-dot[data-state="pending"] { background:#818cf8; }
@@ -2946,8 +2954,6 @@
         background:rgb(31 41 55 / .38); font-size:11.5px; color:#e5e7eb;
         white-space:pre-wrap; overflow-wrap:anywhere;
       }
-      #tbwd-panel .tbwd-detail[data-tone="info"] { border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .32); color:#cffafe; }
-      #tbwd-panel .tbwd-detail[data-tone="ok"] { border-color:rgb(74 222 128 / .45); background:rgb(20 83 45 / .32); color:#bbf7d0; }
       #tbwd-panel .tbwd-detail[data-tone="warn"] { border-color:rgb(234 179 8 / .5); background:rgb(113 63 18 / .32); color:#fef08a; }
       #tbwd-panel .tbwd-detail[data-tone="danger"] { border-color:rgb(239 68 68 / .5); background:rgb(127 29 29 / .34); color:#fecaca; }
       #tbwd-panel .tbwd-quick-bar { display:grid; grid-template-columns:1fr auto; gap:6px; margin:0 0 10px; }
@@ -2966,13 +2972,13 @@
         border-color:rgb(6 182 212 / .55); background:rgb(22 78 99 / .46); color:#67e8f9; font-weight:600;
       }
       #tbwd-panel .tbwd-action-danger {
-        border-color:rgb(239 68 68 / .45); background:rgb(127 29 29 / .36); color:#fca5a5;
+        color:#fca5a5;
       }
       #tbwd-panel .tbwd-action:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
       @media(hover:hover) {
         #tbwd-panel .tbwd-action:hover { background:rgb(55 65 81 / .58); border-color:rgb(156 163 175 / .45); }
         #tbwd-panel .tbwd-action-primary:hover { background:rgb(21 94 117 / .58); border-color:#06b6d4; color:#a5f3fc; }
-        #tbwd-panel .tbwd-action-danger:hover { background:rgb(153 27 27 / .5); border-color:#ef4444; color:#fecaca; }
+        #tbwd-panel .tbwd-action-danger:hover { background:rgb(127 29 29 / .48); border-color:rgb(239 68 68 / .55); color:#fecaca; }
       }
       #tbwd-panel .tbwd-acc { border:1px solid rgb(255 255 255 / .11); border-radius:8px; background:rgb(31 41 55 / .38); overflow:hidden; }
       #tbwd-panel .tbwd-acc-head { border:0; border-radius:0; background:transparent; padding:9px 10px; font-weight:600; color:#f3f4f6; }
@@ -2990,8 +2996,6 @@
         padding:2px 8px; border-radius:9999px; font-size:11px; font-weight:600;
         border:1px solid rgb(255 255 255 / .14); background:rgb(31 41 55 / .46); color:#d1d5db;
       }
-      #tbwd-panel .tbwd-pill-info { border-color:rgb(6 182 212 / .45); background:rgb(22 78 99 / .38); color:#67e8f9; }
-      #tbwd-panel .tbwd-pill-ok { border-color:rgb(74 222 128 / .4); background:rgb(20 83 45 / .38); color:#86efac; }
       #tbwd-panel .tbwd-pill-warn { border-color:rgb(234 179 8 / .48); background:rgb(113 63 18 / .38); color:#fde047; }
       #tbwd-panel .tbwd-pill-danger { border-color:rgb(239 68 68 / .48); background:rgb(127 29 29 / .38); color:#fca5a5; }
       #tbwd-panel .tbwd-sec { margin:0 0 10px; display:grid; gap:6px; }
@@ -3001,17 +3005,11 @@
         padding:8px 9px; border:1px solid rgb(255 255 255 / .11); border-radius:8px;
         background:rgb(31 41 55 / .38); display:grid; gap:6px;
       }
-      #tbwd-panel .tbwd-item-active { border-left:3px solid #06b6d4; }
-      #tbwd-panel .tbwd-item-queued { border-left:3px solid #f59e0b; }
-      #tbwd-panel .tbwd-item-ready { border-left:3px solid #22c55e; }
       #tbwd-panel .tbwd-item-top { display:flex; align-items:flex-start; gap:6px; }
       #tbwd-panel .tbwd-badge {
         flex:0 0 auto; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700;
-        background:rgb(55 65 81 / .7); border:1px solid rgb(156 163 175 / .4); color:#e5e7eb;
+        background:rgb(255 255 255 / .08); border:1px solid rgb(255 255 255 / .14); color:#d1d5db;
       }
-      #tbwd-panel .tbwd-badge[data-kind="torrents"] { background:#4f46e5; border-color:#6366f1; color:#fff; }
-      #tbwd-panel .tbwd-badge[data-kind="usenet"] { background:rgb(120 53 15 / .5); border-color:rgb(245 158 11 / .6); color:#fde68a; }
-      #tbwd-panel .tbwd-badge[data-kind="webdl"] { background:rgb(12 74 110 / .5); border-color:rgb(14 165 233 / .6); color:#bae6fd; }
       #tbwd-panel .tbwd-item-name {
         font-size:12px; font-weight:600; color:#f3f4f6; line-height:1.25;
         display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere;
@@ -3030,21 +3028,17 @@
       }
       #tbwd-panel .tbwd-mini:active { transform:scale(.98); }
       #tbwd-panel .tbwd-mini:disabled { opacity:.5; cursor:default; }
-      #tbwd-panel .tbwd-mini-watch { border-color:rgb(20 184 166 / .75); background:rgb(19 78 74 / .44); color:#ccfbf1; }
-      #tbwd-panel .tbwd-mini-link { border-color:rgb(14 165 233 / .65); background:rgb(12 74 110 / .42); color:#e0f2fe; }
-      #tbwd-panel .tbwd-mini-mi { border-color:rgb(168 85 247 / .65); background:rgb(88 28 135 / .42); color:#f3e8ff; }
-      #tbwd-panel .tbwd-mini-mi[aria-pressed="true"] { background:#9333ea; border-color:#a855f7; color:#fff; }
-      #tbwd-panel .tbwd-mini-success { border-color:rgb(34 197 94 / .65); background:rgb(20 83 45 / .44); color:#dcfce7; }
-      #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .65); background:rgb(22 78 99 / .46); color:#cffafe; }
-      #tbwd-panel .tbwd-mini-danger { border-color:rgb(239 68 68 / .6); background:rgb(127 29 29 / .42); color:#fee2e2; }
+      #tbwd-panel .tbwd-mini-watch { border-color:rgb(20 184 166 / .55); background:rgb(19 78 74 / .36); color:#99f6e4; }
+      #tbwd-panel .tbwd-mini-mi[aria-pressed="true"] { border-color:rgb(168 85 247 / .7); background:rgb(126 34 206 / .72); color:#fff; }
+      #tbwd-panel .tbwd-mini-success { border-color:rgb(34 197 94 / .5); background:rgb(20 83 45 / .34); color:#bbf7d0; }
+      #tbwd-panel .tbwd-mini-primary { border-color:rgb(6 182 212 / .55); background:rgb(22 78 99 / .38); color:#a5f3fc; }
+      #tbwd-panel .tbwd-mini-danger:not(:disabled):active { border-color:rgb(239 68 68 / .55); background:rgb(127 29 29 / .48); color:#fecaca; }
       @media(hover:hover) {
         #tbwd-panel .tbwd-mini:not(:disabled):hover { background:rgb(55 65 81 / .65); }
-        #tbwd-panel .tbwd-mini-watch:not(:disabled):hover { background:rgb(17 94 89 / .62); }
-        #tbwd-panel .tbwd-mini-link:not(:disabled):hover { background:rgb(7 89 133 / .6); }
-        #tbwd-panel .tbwd-mini-mi:not([aria-pressed="true"]):not(:disabled):hover { background:rgb(107 33 168 / .56); }
-        #tbwd-panel .tbwd-mini-success:not(:disabled):hover { background:rgb(22 101 52 / .6); }
-        #tbwd-panel .tbwd-mini-primary:not(:disabled):hover { background:rgb(21 94 117 / .62); }
-        #tbwd-panel .tbwd-mini-danger:not(:disabled):hover { background:rgb(153 27 27 / .56); }
+        #tbwd-panel .tbwd-mini-watch:not(:disabled):hover { background:rgb(17 94 89 / .58); }
+        #tbwd-panel .tbwd-mini-success:not(:disabled):hover { background:rgb(22 101 52 / .56); }
+        #tbwd-panel .tbwd-mini-primary:not(:disabled):hover { background:rgb(21 94 117 / .58); }
+        #tbwd-panel .tbwd-mini-danger:not(:disabled):hover { border-color:rgb(239 68 68 / .55); background:rgb(127 29 29 / .48); color:#fecaca; }
       }
       #tbwd-panel .tbwd-card-box,
       #tbwd-panel .tbwd-mi-box {
@@ -4309,7 +4303,7 @@
       #tbwd-filter-menu {
         box-sizing:border-box; position:fixed; z-index:50; margin:0; padding:4px; min-width:156px;
         max-width:calc(100vw - 16px); display:grid; gap:2px; border:1px solid rgb(255 255 255 / .14); border-radius:8px;
-        background:rgb(17 24 39 / .72); backdrop-filter:blur(12px) saturate(125%); -webkit-backdrop-filter:blur(12px) saturate(125%);
+        background:rgb(17 24 39 / .72); backdrop-filter:blur(12px) saturate(85%); -webkit-backdrop-filter:blur(12px) saturate(85%);
         color:#e5e7eb; font:12px/1.3 ui-sans-serif,system-ui,sans-serif;
         box-shadow:0 20px 25px -5px rgb(0 0 0 / .52);
       }
