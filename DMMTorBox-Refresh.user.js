@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM × TorBox Enhanced
 // @namespace    kelvin.torbox.webdav
-// @version      1.0.1
+// @version      1.0.2
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -45,6 +45,17 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 1.0.2:
+ *   - Alinha integralmente ao DMM atual (18/12/2026, main b1d38e4):
+ *     * Restaura os chips e a sincronia bidirecional na aba Usenet reescrita (UsenetReleases.tsx),
+ *       passando a filtrar nativamente pelo input "Filter results" (sem is:tb) e removendo o código
+ *       legado de ocultação de linhas <tr> da antiga tabela ReleaseSection.
+ *     * Alinha o visual dos chips ao padrão compacto restaurado pelo DMM (commit 293e67a:
+ *       rounded / border / px-2 py-0.5 / text-xs, altura 22 px e raio 4 px, sem min-h-8/rounded-md).
+ *     * Atualiza isDmmTorBoxAction() para os botões ativos (Instant TB, DL with TB, TB if cached,
+ *       TorBox na Usenet e TB / TB Download (N) em /hashlist), mantendo Cast (TB) e TB (XX%) fora.
+ *     * Reconhece o estado vazio data-testid="anime-no-torrents" em páginas de anime no auto Show More.
  *
  * 1.0.1:
  *   - Novo ícone de marca exclusivo ("Cloud-Prism": nuvem aberta com prisma cúbico do TorBox),
@@ -264,9 +275,9 @@
  *   - Renomeado para DMM X TorBox Auto Refresh, sincronização automática da API key do DMM
  *     (localStorage['tb:apiKey'], incluindo troca de conta) e feedback visual no botão NZB.
  *
- * Revalidado em 13/12/2026:
- *   - DMM v4.0.1 (main aab44f6; Tailwind v4.3.3;
- *     AvailabilityTokens/SearchControls/SearchTokens/CacheAction/FloatingLibraryIndicator/UsenetResults/toastOptions/mediainfo).
+ * Revalidado em 18/12/2026:
+ *   - DMM v4.0.1 (main b1d38e4; Tailwind v4.3.3;
+ *     UsenetReleases/AvailabilityTokens/SearchTokens/SearchControls/CacheAction/FloatingLibraryIndicator/UsenetResults/toastOptions/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
  *   - wBlock 4.0.0 (wblock-engine, validação estrita de @connect, UserScript.swift e
@@ -279,7 +290,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.0.1';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.0.2';
   const SCRIPT_TITLE = 'DMM × TorBox Enhanced';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -2650,18 +2661,18 @@
     if (!IS_DMM) return;
     sharedFilterState = { fmt: p.fmt, tier: effectiveTier(p.fmt, p.tier), hdr: p.hdr };
     sharedTb = p.tb;
-    if (fMode === 'torrents') {
-      const rest = queryTerms().filter(term => !OUR_TOKENS.has(term) && term !== 'is:tb');
+    if (fMode === 'torrents' || fMode === 'usenet') {
+      const rest = queryTerms().filter(term => !OUR_TOKENS.has(term) && (fMode !== 'torrents' || term !== 'is:tb'));
       const nextTerms = [...rest, ...termsFromState(sharedFilterState)];
-      if (sharedTb) nextTerms.push('is:tb');
+      if (fMode === 'torrents' && sharedTb) nextTerms.push('is:tb');
       setQueryValue(nextTerms.join(' '));
-      if (p.moreTarget <= 0) { resetAutoMore(); autoMoreDone = true; }
-      else if (autoMoreDone && (autoMoreBaseCount < 0 ? !!findShowMoreButton() : autoMoreBaseCount <= p.moreTarget)) {
-        autoMoreDone = false;
-        autoClickShowMore();
+      if (fMode === 'torrents') {
+        if (p.moreTarget <= 0) { resetAutoMore(); autoMoreDone = true; }
+        else if (autoMoreDone && (autoMoreBaseCount < 0 ? !!findShowMoreButton() : autoMoreBaseCount <= p.moreTarget)) {
+          autoMoreDone = false;
+          autoClickShowMore();
+        }
       }
-    } else if (fMode === 'usenet') {
-      applyUsenetFilter();
     }
     renderFilterChips();
   }
@@ -2688,10 +2699,10 @@
     const btn = target?.closest?.('button');
     if (!btn || btn.disabled || btn.closest('#tbwd-panel, #tbwd-control, #tbwd-filter-menu')) return false;
     const label = btn.getAttribute('aria-label') || '';
-    if (/^Send .+ to TorBox$/.test(label) || /^Instant TB \(/.test(label)) return true;
+    if (/^Send .+ to TorBox$/.test(label) || /^Instant TB(?:\s*\(|$)/.test(label)) return true;
     const text = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-    if (/^(?:TorBox\s*(?:·\s*(?:Cache only|May fetch)|NZB(?:\s*·\s*may fetch)?)|Instant TB\s*\([^)]+\))$/i.test(text)) return true;
-    return text === 'TB' && /^\/hashlist\b/.test(window.location.pathname);
+    if (/^(?:Instant TB(?:\s*\([^)]+\))?|DL with TB(?:\s*\(archive\))?|TB if cached)$/i.test(text)) return true;
+    return /^\/hashlist\b/.test(window.location.pathname) && /^(?:TB|TB Download\s*\(\d+\))$/.test(text);
   }
   function schedule(delay = pollDelay()) {
     clearTimeout(timer);
@@ -3776,10 +3787,11 @@
   }
 
   // ----------------------------- Filtros TRaSH Guides + Dolby Vision / HDR10+ (DMM)
-  // Chips no mesmo padrão do DMM (AvailabilityTokens/SearchTokens). Nas abas de torrents
-  // o estado vive em #query, como os chips nativos: o quickSearch do DMM separa o texto por
-  // espaço e aplica AND entre os termos, então nenhum termo pode ter espaço nem começar com
-  // "-" (exclusão). Na aba Usenet não há #query: as linhas <tr> são ocultadas pelo título.
+  // Chips no mesmo padrão do DMM (AvailabilityTokens/SearchTokens). Tanto em SearchControls
+  // (#query, abas de torrents) quanto em UsenetReleases (input[aria-label="Filter results"]),
+  // o estado vive no campo controlado nativo: o filtro separa por espaço e aplica AND entre
+  // os termos, então nenhum termo pode ter espaço nem começar com "-" (exclusão). Na aba Usenet
+  // nunca escrevemos is:tb, pois filterReleases() não implementa operadores is:*.
   const FILTER_FORMATS = ['web', 'remux'];
   const TIER_ORDER = ['1', '2', '3', '12', '123'];
   const TIER_LABEL = { 12: 'Tiers 1–2', 1: 'Tier 1', 2: 'Tier 2', 3: 'Tier 3', 123: 'Tiers 1–3' };
@@ -3827,7 +3839,7 @@
       }
     }
   };
-  const NATIVE_CHIP_BASE = 'min-h-8 rounded-md border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
+  const NATIVE_CHIP_BASE = 'cursor-pointer rounded border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
   const FILTER_ROUTE = /^\/(movie|show|anime)\//;
   const MORE_RESULTS_COOLDOWN = 2100;
   const AUTO_MORE_TOAST_GRACE = 350;
@@ -3847,7 +3859,6 @@
   const tierAvailableCache = new Map();
   let fMode = null;     // 'torrents' | 'usenet' | null
   let fHost = null;
-  let fWrapper = null;  // apenas na aba Usenet
   let fGroup = null;
   let fChips = null;
   let fMenu = null;
@@ -3883,8 +3894,6 @@
   let sharedTb = initPrefs.tb;
   let tbSyncedInput = null;
   let syncingQuery = false;
-  let usenetMatchKey = '';
-  let usenetMatchers = [];
   const mediaKey = () => window.location.pathname.replace(USENET_PATH_RE, '').toLowerCase();
 
   function tierToken(fmt, tier, show) {
@@ -3936,7 +3945,10 @@
     else if (state.hdr === 'hdr10p') terms.push(HDR10P_TOKEN);
     return terms;
   }
-  const queryInput = () => document.getElementById('query');
+  const isUsenetPath = () => USENET_PATH_RE.test(window.location.pathname);
+  const queryInput = () => isUsenetPath()
+    ? document.querySelector('input[aria-label="Filter results"]:not(#query)')
+    : document.getElementById('query');
   const queryTerms = (input = queryInput()) => String(input?.value || '').split(/\s+/).filter(Boolean);
   function setQueryValue(next) {
     const input = queryInput();
@@ -3953,49 +3965,17 @@
   }
   function commitFilter(next) {
     sharedFilterState = next;
-    if (fMode === 'torrents') {
+    if (fMode === 'torrents' || fMode === 'usenet') {
       const rest = queryTerms().filter(term => !OUR_TOKENS.has(term));
       setQueryValue([...rest, ...termsFromState(next)].join(' '));
-    } else if (fMode === 'usenet') {
-      applyUsenetFilter();
     }
     renderFilterChips();
   }
-  function applyUsenetFilter() {
-    if (fMode !== 'usenet') return;
-    const terms = termsFromState(sharedFilterState);
-    const matchKey = terms.join(' ');
-    if (matchKey !== usenetMatchKey) {
-      usenetMatchKey = matchKey;
-      usenetMatchers = terms.map(term => new RegExp(term, 'i'));
-    }
-    const matchers = usenetMatchers;
-    for (const heading of document.querySelectorAll('h2 > button[aria-expanded]')) {
-      const section = heading.parentElement?.parentElement;
-      if (!section) continue;
-      for (const row of section.querySelectorAll('tbody > tr')) {
-        const cell = row.firstElementChild;
-        let title = '';
-        if (cell) {
-          for (const node of cell.childNodes) if (node.nodeType === 3) title += node.textContent;
-          title = title.trim() || cell.textContent || '';
-        }
-        const hide = matchers.length > 0 && !matchers.every(m => m.test(title));
-        if (hide) {
-          if (row.style.display !== 'none') row.style.display = 'none';
-          if (row.dataset.tbwdHidden !== '1') row.dataset.tbwdHidden = '1';
-        } else if (row.dataset.tbwdHidden) {
-          row.style.display = '';
-          delete row.dataset.tbwdHidden;
-        }
-      }
-    }
-  }
   function nativeChipClass(scope) {
-    // Herda altura (min-h-8), raio (rounded-md), tipografia e espaçamento do chip nativo vivo no DMM
+    // Herda raio (rounded), tipografia e espaçamento do chip nativo vivo no DMM
     // (sem as cores), para acompanhar futuras mudanças visuais. Sem amostra, usa a classe atual do DMM.
     const sample = scope?.querySelector(
-      'button[aria-pressed].border:not(.tbwd-chip), button.rounded-md:not(.tbwd-chip)'
+      'button[aria-pressed].border:not(.tbwd-chip), button.rounded.border:not(.tbwd-chip)'
     );
     const kept = String(sample?.className || NATIVE_CHIP_BASE).split(/\s+/).filter(c => c && !c.includes(':') &&
       (!/^(?:bg|border|text)-/.test(c) || /^text-(?:xs|sm|base|lg|xl|\d+xl)$/.test(c) || /^border-\d+$/.test(c)));
@@ -4073,7 +4053,7 @@
   function buildFilterGroup(scope) {
     fChipClass = nativeChipClass(scope);
     fGroup = document.createElement('div');
-    fGroup.className = 'flex shrink-0 flex-row flex-nowrap gap-1';
+    fGroup.className = 'flex shrink-0 flex-row flex-nowrap items-center gap-1';
     fGroup.dataset.tbwdFilters = '1';
     fChips = {
       web: makeFilterChip('web', 'Filtrar WEB-DL pelos tiers do TRaSH Guides', chip => openFilterMenu('web', chip), true),
@@ -4114,10 +4094,11 @@
     if (group && fGroup.nextElementSibling !== group) fHost.insertBefore(group, fGroup.nextSibling);
   }
   function findTokenBar(input = queryInput()) {
-    // Barra de chips em SearchControls (último .overflow-x-auto do contêiner logo abaixo do #query;
-    // em séries/animes o primeiro .overflow-x-auto é a navegação de episódios).
+    // Em UsenetReleases, a barra .overflow-x-auto é irmã direta da linha do input.
+    // Em SearchControls (séries/animes), é o último .overflow-x-auto dentro do irmão (após EpisodeChips).
     const next = input?.parentElement?.nextElementSibling;
     if (!next) return null;
+    if (next.classList?.contains('overflow-x-auto')) return next;
     const bars = next.querySelectorAll(':scope > .overflow-x-auto');
     return bars.length ? bars[bars.length - 1] : null;
   }
@@ -4183,7 +4164,7 @@
     const btn = findShowMoreButton();
     const loading = !!document.querySelector('[data-testid="search-source-progress"]');
     if (!btn) {
-      if (!loading && (autoMoreBaseCount >= 0 || autoMoreToastless || document.querySelector('[data-testid="no-torrents"]'))) {
+      if (!loading && (autoMoreBaseCount >= 0 || autoMoreToastless || document.querySelector('[data-testid="no-torrents"], [data-testid="anime-no-torrents"]'))) {
         resetAutoMore();
         autoMoreDone = true;
       }
@@ -4232,37 +4213,26 @@
   }
   function teardownFilterBar() {
     closeFilterMenu();
-    (fWrapper || fGroup)?.remove();
-    fMode = null; fHost = null; fWrapper = null; fGroup = null; fChips = null;
+    fGroup?.remove();
+    fMode = null; fHost = null; fGroup = null; fChips = null;
     autoMorePath = '';
     resetAutoMore();
   }
   function ensureFilterBar() {
     if (!IS_DMM) return;
-    let mode = null, host = null, before = null, qInput = null;
+    let mode = null, host = null, qInput = null;
     if (FILTER_ROUTE.test(window.location.pathname)) {
       qInput = queryInput();
       const bar = findTokenBar(qInput);
-      if (bar) { mode = 'torrents'; host = bar; }
-      else if (USENET_PATH_RE.test(window.location.pathname)) {
-        const section = document.querySelector('h2 > button[aria-expanded]')?.parentElement?.parentElement;
-        if (section?.parentElement) { mode = 'usenet'; host = section.parentElement; before = section; }
-      }
+      if (bar) { mode = isUsenetPath() ? 'usenet' : 'torrents'; host = bar; }
     }
     if (!mode) { if (fMode) teardownFilterBar(); return; }
     if (fMode !== mode || fHost !== host || !fGroup?.isConnected) {
       if (fMode) teardownFilterBar();
-      buildFilterGroup(mode === 'torrents' ? host : null);
+      buildFilterGroup(host);
       fMode = mode; fHost = host;
-      if (mode === 'torrents') {
-        // No início da barra de chips, antes dos tokens de título do DMM.
-        host.insertBefore(fGroup, host.firstChild);
-      } else {
-        fWrapper = document.createElement('div');
-        fWrapper.className = 'mx-2 mt-1 flex items-center gap-1.5 overflow-x-auto py-1';
-        fWrapper.appendChild(fGroup);
-        host.insertBefore(fWrapper, before);
-      }
+      // No início da barra nativa de chips (Torrents ou Usenet), antes dos tokens do DMM.
+      host.insertBefore(fGroup, host.firstChild);
     }
     const currentMedia = mediaKey();
     if (currentMedia && currentMedia !== activeMediaKey) {
@@ -4276,18 +4246,17 @@
     if (normTier !== sharedFilterState.tier) {
       sharedFilterState = { ...sharedFilterState, tier: normTier };
     }
-    const input = mode === 'torrents' ? qInput : null;
-    if (input) {
-      // Sincroniza #query recém-montado com sharedFilterState e, quando TorBox está ativo, já
-      // aplica is:tb na mesma escrita (garantindo que o botão TB ✓ apareça mesmo com contagem 0).
-      const terms = queryTerms(input);
+    if (qInput) {
+      // Sincroniza o input controlado (#query ou Filter results da Usenet) com sharedFilterState.
+      // is:tb é aplicado somente em Torrents (filterReleases da Usenet não suporta operadores is:*).
+      const terms = queryTerms(qInput);
       const qState = stateFromTerms(terms);
       const needsFilterSync = qState.fmt !== sharedFilterState.fmt ||
         qState.tier !== sharedFilterState.tier || qState.hdr !== sharedFilterState.hdr;
-      const canSyncTb = tbSyncedInput !== input && (!!nativeTbChip() || !!readDmmTorBoxKey());
-      const hasAnyAvail = terms.some(t => /^is:(?:rd|ad|tb|pm|oc|dl|cached|uncached)$/i.test(t));
+      const canSyncTb = mode === 'torrents' && tbSyncedInput !== qInput && (!!nativeTbChip() || !!readDmmTorBoxKey());
+      const hasAnyAvail = terms.some(t => /^-?is:(?:rd|ad|tb|pm|oc|dl|cached|uncached)$/i.test(t));
       const needsTbSync = canSyncTb && sharedTb && !hasAnyAvail;
-      if (canSyncTb) tbSyncedInput = input;
+      if (canSyncTb) tbSyncedInput = qInput;
       if (needsFilterSync || needsTbSync) {
         const rest = terms.filter(term => !OUR_TOKENS.has(term));
         const nextTerms = [...rest, ...termsFromState(sharedFilterState)];
@@ -4305,10 +4274,9 @@
         resetAutoMore();
       }
       autoClickShowMore();
+      placeAvailability();
     }
-    placeAvailability();
     renderFilterChips();
-    if (mode === 'usenet') applyUsenetFilter();
   }
   function initDmmFilters() {
     if (!IS_DMM || !document.body) return;
@@ -4317,27 +4285,27 @@
       .tbwd-chip {
         box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0;
         display:inline-flex; align-items:center; justify-content:center;
-        min-height:2rem; border-radius:.375rem; border:1px solid transparent; padding:2px 8px;
-        font:500 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
+        border-radius:.25rem; border:1px solid transparent; padding:2px 8px;
+        font:400 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
         user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
         transition:transform 75ms, background-color 150ms, color 150ms, border-color 150ms;
       }
       .tbwd-chip:active { transform:scale(.98); }
       .tbwd-chip:focus-visible { outline:2px solid #22d3ee; outline-offset:2px; }
-      .tbwd-chip[data-tbwd-tone="web"] { border-color:#06b6d4; background:rgb(22 78 99 / .25); color:#cffafe; }
-      .tbwd-chip[data-tbwd-tone="remux"] { border-color:#f59e0b; background:rgb(120 53 15 / .25); color:#fef3c7; }
-      .tbwd-chip[data-tbwd-tone="dv"] { border-color:#a855f7; background:rgb(88 28 135 / .25); color:#f3e8ff; }
-      .tbwd-chip[data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:rgb(136 19 55 / .25); color:#ffe4e6; }
+      .tbwd-chip[data-tbwd-tone="web"] { border-color:#06b6d4; background:rgb(22 78 99 / .3); color:#cffafe; }
+      .tbwd-chip[data-tbwd-tone="remux"] { border-color:#f59e0b; background:rgb(120 53 15 / .3); color:#fef3c7; }
+      .tbwd-chip[data-tbwd-tone="dv"] { border-color:#a855f7; background:rgb(88 28 135 / .3); color:#f3e8ff; }
+      .tbwd-chip[data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:rgb(136 19 55 / .3); color:#ffe4e6; }
       @media(hover:hover) {
-        .tbwd-chip[data-tbwd-tone="web"]:hover { background:rgb(21 94 117 / .45); }
-        .tbwd-chip[data-tbwd-tone="remux"]:hover { background:rgb(146 64 14 / .45); }
-        .tbwd-chip[data-tbwd-tone="dv"]:hover { background:rgb(107 33 168 / .45); }
-        .tbwd-chip[data-tbwd-tone="hdr10p"]:hover { background:rgb(159 18 57 / .45); }
+        .tbwd-chip[data-tbwd-tone="web"]:hover { background:rgb(21 94 117 / .5); }
+        .tbwd-chip[data-tbwd-tone="remux"]:hover { background:rgb(146 64 14 / .5); }
+        .tbwd-chip[data-tbwd-tone="dv"]:hover { background:rgb(107 33 168 / .5); }
+        .tbwd-chip[data-tbwd-tone="hdr10p"]:hover { background:rgb(159 18 57 / .5); }
       }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="web"] { border-color:#22d3ee; background:#22d3ee; color:#000; font-weight:600; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="remux"] { border-color:#f59e0b; background:#f59e0b; color:#000; font-weight:600; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="dv"] { border-color:#a855f7; background:#a855f7; color:#fff; font-weight:600; }
-      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:#f43f5e; color:#fff; font-weight:600; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="web"] { border-color:#22d3ee; background:#22d3ee; color:#000; font-weight:500; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="remux"] { border-color:#f59e0b; background:#f59e0b; color:#000; font-weight:500; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="dv"] { border-color:#a855f7; background:#a855f7; color:#fff; font-weight:500; }
+      .tbwd-chip[aria-pressed="true"][data-tbwd-tone="hdr10p"] { border-color:#f43f5e; background:#f43f5e; color:#fff; font-weight:500; }
       #tbwd-filter-menu {
         box-sizing:border-box; position:fixed; z-index:50; margin:0; padding:4px; min-width:156px;
         max-width:calc(100vw - 16px); display:grid; gap:2px; border:1px solid rgb(255 255 255 / .14); border-radius:8px;
@@ -4369,21 +4337,22 @@
     dmmFilterQueue = queue;
     document.addEventListener('input', event => {
       if (syncingQuery) return;
-      if (event.target?.id === 'query') {
-        if (fMode === 'torrents') {
-          const terms = queryTerms();
+      const inp = queryInput();
+      if (inp && event.target === inp) {
+        if (fMode === 'torrents' || fMode === 'usenet') {
+          const terms = queryTerms(inp);
           sharedFilterState = stateFromTerms(terms);
-          sharedTb = terms.includes('is:tb');
+          if (fMode === 'torrents') sharedTb = terms.includes('is:tb');
         }
         renderFilterChips();
       }
     }, true);
-    // O botão Reset do DMM limpa o #query sem disparar "input"; cliques em disponibilidade atualizam sharedTb;
+    // O botão Reset do DMM limpa o filtro sem disparar "input"; cliques em disponibilidade atualizam sharedTb;
     // cliques de envio ao TorBox aceleram a sondagem.
     document.addEventListener('click', event => {
       if (event.target?.closest?.('button[title="Reset search"], button[aria-label="Reset search"]')) {
         sharedFilterState = { fmt: null, tier: null, hdr: null };
-        sharedTb = false;
+        if (fMode === 'torrents') sharedTb = false;
         setTimeout(queue, 50);
       } else {
         const native = nativeTbChip();
