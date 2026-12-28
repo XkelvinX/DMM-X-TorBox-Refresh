@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM × TorBox Enhanced
 // @namespace    kelvin.torbox.webdav
-// @version      1.0.3
+// @version      1.1.0
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -45,6 +45,31 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 1.1.0:
+ *   - Alinha integralmente ao DMM atual (28/12/2026, main 5d3141b):
+ *     * Atualiza altura mínima dos chips para min-h-6 (24 px, commit bef21cd), acompanhando
+ *       ResolutionTokens, ReleaseSelects, TrackLanguageSelect, SearchTokens e AvailabilityTokens.
+ *     * Ignora a nova aba HTTP Streams (/http) sem perder filtros ao alternar entre Torrents,
+ *       HTTP e Usenet; reseta a paginação automática ao trocar ?episode= em séries/animes.
+ *     * Reconhece o botão TorBox em audiobooks (/books) para boost de sondagem e cliques em
+ *       qualquer chip nativo de disponibilidade mesmo quando TB ✓ está oculto.
+ *   - Alinha ao TRaSH Guides (51ee012, 27/12/2026): adiciona chortle ao Radarr WEB Tier 02.
+ *   - Alinha à TorBox API v1 (OpenAPI) e TorBox AI Skills:
+ *     * Consulta a fila multi-tipo (torrent, webdl e usenet apenas em contas Pro/desconhecido)
+ *       após obter o plano em /user/me.
+ *     * Preserva ready real em torrents em seeding (uploading/stalledUP), exibe velocidade ↑ e
+ *       oferece botão Parar seed (stop_seeding) para liberar slots sem apagar o item.
+ *     * Adiciona append_name=true em requestdl, lê X-RateLimit-Reset como fallback de Retry-After,
+ *       trata ITEM_NOT_FOUND / data: null como lista vazia, inspeciona PLAN_RESTRICTED_FEATURE em
+ *       HTTP 500, repassa detail da API e separa limites de conta (429 ACTIVE_LIMIT etc.) do
+ *       rate limit compartilhado entre abas.
+ *     * Adiciona &files=true no fallback /{kind}/mylist e esconde ▶ Infuse em itens não-vídeo.
+ *   - Parser binário, wBlock 4.0.2 e otimizações:
+ *     * Assume eng por padrão no MKV (RFC 9559) quando Language/LanguageBCP47 são omitidos, mapeia
+ *       MP3/MP2, corrige offset de canais MP4 AudioSampleEntry v2 e adiciona timeout no fetch de fallback.
+ *     * Limpa chaves GM órfãs (tb_webdav_poll_v1_*) ao trocar/apagar a API key (teto iOS wBlock 4.0.2),
+ *       pula re-render de cards inalterados e otimiza ordenação por timestamp UTC.
  *
  * 1.0.3:
  *   - Reduz o ruído cromático dentro do painel flutuante e no vidro fosco sobre os cards do DMM:
@@ -188,120 +213,22 @@
  *   - Evita varredura de botões durante o cooldown já agendado em autoClickShowMore() e usa
  *     GM_setClipboard como caminho rápido ao copiar diagnósticos.
  *
- * 0.88:
- *   - Reduz o limite automático de "Show More Results" de 3500 para 3000 torrents únicos encontrados.
- *   - Otimiza a busca por "Show More Results" (HTMLCollection reversa em O(1) no rodapé), evita
- *     varreduras redundantes da âncora no MutationObserver quando já conectada e elimina
- *     serializações JSON.stringify desnecessárias em repouso.
- *   - Trata HTTP 403 UPGRADE_REQUIRED e NO_AUTH da OpenAPI atual do TorBox como restrição/erro
- *     de conta sem entrar em loop de retentativas.
- *
- * 0.87:
- *   - Define Tier 1 como padrão nos filtros iniciais (WEB-DL: T1 + Dolby Vision + TB ✓) e
- *     move Tiers 1–2 no menu para depois de Tier 3 (Tier 1, Tier 2, Tier 3, Tiers 1–2, Tiers 1–3).
- *
- * 0.86:
- *   - Corrige o contêiner de notificações do DMM para [data-rht-toaster] (react-hot-toast 2.6.1
- *     em produção no DMM), eliminando o seletor obsoleto #_rht_toaster e zerando a transição do
- *     wrapper para evitar sobreposição fantasma de 230 ms ao trocar notificações.
- *
- * 0.85:
- *   - Refatora a notificação única do DMM para um estado positivo único (data-tbwd-active)
- *     com observação dedicada em #_rht_toaster e ocultação por visibility/opacity: preserva a
- *     medição de altura do react-hot-toast, suporta toasts atualizados no lugar ({ id }) e
- *     reconecta automaticamente ao remontar o contêiner em navegações SPA.
- *
- * 0.84:
- *   - Mantém apenas uma notificação do DMM visível por vez (#_rht_toaster), substituindo
- *     imediatamente avisos anteriores sem acúmulo e sem afetar a leitura de contagem.
- *
- * 0.83:
- *   - Corrige HTTP 404 no refresh do WebDAV restaurando a URL sem barra final (https://webdav.torbox.app/refresh).
- *
- * 0.82:
- *   - Aumenta o limite automático de "Show More Results" de 2000 para 3500 torrents únicos encontrados.
- *
- * 0.81:
- *   - Corrige isDmmTorBoxAction para "DL with TB (archive)" e o botão "TB" em /hashlist,
- *     e libera boostPolling() para furar a espera ociosa do lease local quando não há outra
- *     aba consultando nem backoff de erro/429.
- *   - Preserva a escolha do chip nativo TB ✓ ao alternar entre Torrents e Usenet no mesmo título.
- *   - Pausa autoMoreTimer ao ocultar a aba e encerra a paginação automática diante de erro do DMM (HTTP 403).
- *   - Unifica os MutationObservers em document.body, restringe o re-sync de clique ao Reset,
- *     isola o título na aba Usenet (sem colar o badge "Season pack"), usa a URL canônica
- *     https://webdav.torbox.app/refresh/ e adiciona FIEND ao Radarr WEB Tier 03.
- *
- * 0.80:
- *   - Acelera o "Show More Results" pulando a espera pelo toast de cache nas páginas
- *     intermediárias enquanto o teto matemático (100/página em filmes/séries, 50 em anime)
- *     não ultrapassar 2000 torrents, respeitando a janela de 2,1 s do rate limit do DMM.
- *
- * 0.79:
- *   - Aciona automaticamente o botão "Show More Results" ao abrir a aba Torrents de um título
- *     até ultrapassar 2000 torrents únicos encontrados (ou até os resultados terminarem).
- *
- * 0.78:
- *   - Deixa o botão circular flutuante sempre translúcido com desfoque de fundo (backdrop-filter: blur).
- *
- * 0.77:
- *   - Corrige o indicador travado em "?" ignorando itens antigos finalizados sem arquivos
- *     (expurgados/removidos), inativos ou sem metadados há mais de 60 s no TorBox.
- *   - Prioriza a exibição do "OK" por 6 s sempre que um refresh do WebDAV é concluído,
- *     mesmo quando há outros downloads em andamento.
- *   - Adiciona o chip HDR10+ (HDR10+, HDR10Plus, HDR10.Plus, HDR10p) ao lado do Dolby Vision,
- *     mutuamente exclusivos e sincronizados entre as abas Torrents e Usenet.
- *
- * 0.76:
- *   - Acelera a sondagem (3 s por 60 s) ao clicar nos botões nativos do DMM que adicionam
- *     downloads ao TorBox (TorBox Usenet, Instant TB, DL with TB e TB Add).
- *   - Limpeza de CSS e código órfão.
- *
- * 0.75:
- *   - Removida a interceptação e envio próprio de NZBs no DMM (agora nativo no DMM via
- *     src/utils/torboxUsenet.ts e botão TorBox em UsenetResults.tsx).
- *
- * 0.74:
- *   - Sincronização bidirecional completa dos chips (WEB-DL, Remux e Dolby Vision) entre
- *     as abas Torrents e Usenet. Reset na aba Torrents limpa filtros em ambas.
- *
- * 0.73:
- *   - Tiers do TRaSH reconhecem o grupo após "- " (ex.: "English - HONE)"), não só "-HONE".
- *
- * 0.72:
- *   - Botões WEB-DL ▾, Remux ▾, Dolby Vision e o chip nativo TB (movido, não copiado) no início da barra; padrão: WEB-DL
- *     Tiers 1–2 + Dolby Vision + TB. Cache dos regex do filtro Usenet.
- *
- * 0.70:
- *   - Chips nativos no DMM: WEB-DL ▾ e Remux ▾ (Tiers 1–2, 1, 2, 3 e 1–3 do TRaSH Guides) e
- *     Dolby Vision (DV, DoVi, Dolby Vision). Nas abas de torrents atualizam o #query como os
- *     chips do DMM; na aba Usenet filtram as linhas das tabelas pelo título do release.
- *     Estilo herdado dos chips nativos vivos do DMM. Dolby Vision inicia selecionado.
- *
- * 0.65:
- *   - Upload de NZB via fetch() + FormData nativos como padrão (elimina montagem manual de
- *     multipart em memória e supera o limite de 2 MiB do GM_xmlhttpRequest no wBlock iOS).
- *   - Otimizações de memória e CPU: extração de metadados NZB restrita ao bloco <head>,
- *     instância única de TextEncoder, MutationObserver sem alocação de arrays temporários
- *     e limite de retenção no mapa de botões NZB.
- *   - Renomeado para DMM X TorBox Auto Refresh, sincronização automática da API key do DMM
- *     (localStorage['tb:apiKey'], incluindo troca de conta) e feedback visual no botão NZB.
- *
- * Revalidado em 18/12/2026:
- *   - DMM v4.0.1 (main b1d38e4; Tailwind v4.3.3;
- *     UsenetReleases/AvailabilityTokens/SearchTokens/SearchControls/CacheAction/FloatingLibraryIndicator/UsenetResults/toastOptions/mediainfo).
- *   - TorBox API v1 (https://api.torbox.app/openapi.json) e WebDAV /refresh
+ * Revalidado em 28/12/2026:
+ *   - DMM v4.0.1 (main 5d3141b; Tailwind v4.3.3; HttpStreams/ResolutionTokens/ReleaseSelects/
+ *     TrackLanguageSelect/SearchControls/AvailabilityTokens/UsenetReleases/CacheAction/books/mediainfo).
+ *   - TorBox API v1 (https://api.torbox.app/openapi.json), AI Skills e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
- *   - wBlock 4.0.0 (wblock-engine, validação estrita de @connect, UserScript.swift e
- *     extension-src/userscript-injector.js).
+ *   - TRaSH Guides (51ee012, 27/12/2026).
+ *   - wBlock 4.0.2 (d2695f5; cache iOS 256 KB/script, storage 1 MB/script).
  * Endpoints preservados; círculo independente no celular e acima do nativo visível.
- * HTTP 429 da API pausa torrents, Usenet e WebDL entre abas do userscript.
+ * HTTP 429 RATE_LIMIT_EXCEEDED pausa torrents, Usenet e WebDL entre abas do userscript.
  * Contador: arquivos conhecidos; + indica arquivos ainda não enumerados.
  */
 (() => {
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.0.3';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.1.0';
   const SCRIPT_TITLE = 'DMM × TorBox Enhanced';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -315,6 +242,7 @@
   const API_KEY_RE = /^[\x21-\x7e]+$/;
   const DEAD_STATE_RE = /error|failed|cancel|expired|missingfiles|dead|deleted|removed/;
   const USENET_PATH_RE = /\/usenet\/?$/;
+  const HTTP_PATH_RE = /\/http\/?$/;
   // Repositório público: nenhuma chave no código. A chave salva pelas versões
   // anteriores continua no armazenamento do wBlock e segue sendo usada.
   const KINDS = ['torrents', 'usenet', 'webdl'];
@@ -796,17 +724,18 @@
     const i = s.lastIndexOf('/');
     return i >= 0 ? s.slice(i + 1) : s;
   };
+  const sortFiles = files => [...files].sort((a, b) => baseName(a.name).localeCompare(baseName(b.name), undefined, { numeric: true, sensitivity: 'base' }));
   function videoFilesOf(files) {
     if (!Array.isArray(files) || !files.length) return [];
     const videos = files.filter(f => VIDEO_EXT_RE.test(f.name));
+    if (!videos.length) return [];
     const nonSample = videos.filter(f => !/\bsample\b/i.test(f.name));
-    const pool = nonSample.length ? nonSample : videos.length ? videos : files;
-    return [...pool].sort((a, b) => baseName(a.name).localeCompare(baseName(b.name), undefined, { numeric: true, sensitivity: 'base' }));
+    return sortFiles(nonSample.length ? nonSample : videos);
   }
   const largestFile = list => list.length
     ? list.reduce((best, cur) => ((Number(cur.size) || 0) > (Number(best.size) || 0) ? cur : best), list[0])
     : null;
-  const pickVideoFile = files => largestFile(videoFilesOf(files));
+  const pickVideoFile = files => largestFile(videoFilesOf(files)) || largestFile(Array.isArray(files) ? files : []);
   async function copyText(text) {
     try {
       if (typeof GM_setClipboard === 'function') { GM_setClipboard(text, 'text'); return true; }
@@ -1010,6 +939,8 @@
     if (c.startsWith('A_AAC')) return 'AAC';
     if (c === 'A_OPUS') return 'OPUS';
     if (c === 'A_FLAC') return 'FLAC';
+    if (c === 'A_MPEG/L3') return 'MP3';
+    if (c === 'A_MPEG/L2') return 'MP2';
     if (c.startsWith('A_PCM')) return 'PCM';
     if (c === 'S_HDMV/PGS') return 'PGS';
     if (c === 'S_VOBSUB') return 'VOBSUB';
@@ -1055,14 +986,14 @@
     const out = { video: null, audios: [], subs: [] };
     forEachEbmlChild(bytes, start, end, (id, s, e) => {
       if (id !== 0xAE) return;
-      let type = 0, codec = '', lang = '', bcp47 = '', name = '', forced = false;
+      let type = 0, codec = '', lang = '', bcp47 = '', hasLang = false, hasBcp47 = false, name = '', forced = false;
       let width = 0, height = 0, transfer = 0, channels = 0, dovi = null;
       forEachEbmlChild(bytes, s, e, (cid, cs, ce) => {
         const len = ce - cs;
         if (cid === 0x83 && len >= 1) type = readUintBE(bytes, cs, len);
         else if (cid === 0x86) codec = decodeUtf8(bytes, cs, len);
-        else if (cid === 0x22B59C) lang = decodeUtf8(bytes, cs, len);
-        else if (cid === 0x22B59D) bcp47 = decodeUtf8(bytes, cs, len);
+        else if (cid === 0x22B59C) { lang = decodeUtf8(bytes, cs, len); hasLang = true; }
+        else if (cid === 0x22B59D) { bcp47 = decodeUtf8(bytes, cs, len); hasBcp47 = true; }
         else if (cid === 0x536E) name = decodeUtf8(bytes, cs, len);
         else if (cid === 0x55AA && len >= 1) forced = readUintBE(bytes, cs, len) !== 0;
         else if (cid === 0xE0) {
@@ -1089,7 +1020,12 @@
           if ((mapType === 0x64766343 || mapType === 0x64767643) && extra) dovi = parseDoviRecord(extra, 0, extra.length) || dovi;
         }
       });
-      const finalLang = bcp47 || (lang && lang.toLowerCase() !== 'und' ? lang : '');
+      // RFC 9559: quando Language e LanguageBCP47 são omitidos (mkvmerge), o padrão Matroska é eng.
+      const finalLang = hasBcp47
+        ? (bcp47 && bcp47.toLowerCase() !== 'und' ? bcp47 : '')
+        : hasLang
+          ? (lang && lang.toLowerCase() !== 'und' ? lang : '')
+          : 'eng';
       const mapped = mapMkvCodec(codec);
       if (type === 1 && !out.video) {
         out.video = {
@@ -1130,7 +1066,11 @@
       gmFailed = true;
     }
     if (!gmFailed) return parseRes(gmRes.status, gmRes.responseHeaders, gmRes.response);
-    const r = await fetch(url, { headers, credentials: 'omit' });
+    const r = await fetch(url, {
+      headers,
+      credentials: 'omit',
+      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(18000) : undefined
+    });
     const ab = await r.arrayBuffer();
     return parseRes(r.status, r.headers.get('content-range') ? `content-range: ${r.headers.get('content-range')}` : '', ab);
   }
@@ -1329,7 +1269,9 @@
     }
     if (handler === 'soun') {
       const ver = entry.dataStart + 10 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 8, 2) : 0;
-      let channels = entry.dataStart + 18 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 16, 2) : 0;
+      let channels = ver === 2
+        ? (entry.dataStart + 36 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 32, 4) : 0)
+        : (entry.dataStart + 18 <= stsdBox.e ? readUintBE(bytes, entry.dataStart + 16, 2) : 0);
       let atmos = false;
       const subOff = entry.dataStart + (ver === 2 ? 64 : ver === 1 ? 44 : 28);
       forEachMp4Box(bytes, subOff, Math.min(stsdBox.e, entry.end), (sb, sbe) => {
@@ -1579,14 +1521,27 @@
     if (!key || blockedAuth || queuedLoading) return;
     queuedLoading = true;
     try {
-      const res = await request(`${API}/queued/getqueued?bypass_cache=true&limit=50`, `Bearer ${key}`);
-      if (res.status >= 200 && res.status < 300) {
-        const body = JSON.parse(res.responseText);
-        if (body?.success === true) {
-          queuedItems = Array.isArray(body.data) ? body.data : body.data ? [body.data] : [];
-          renderPanel();
-        }
+      const types = accountInfo && accountInfo.plan !== 2 ? ['torrent', 'webdl'] : ['torrent', 'usenet', 'webdl'];
+      const results = await Promise.allSettled(
+        types.map(async t => {
+          const res = await request(`${API}/queued/getqueued?type=${t}&bypass_cache=true&limit=50`, `Bearer ${key}`);
+          if (res.status < 200 || res.status >= 300) return [];
+          const body = JSON.parse(res.responseText);
+          if (body?.success !== true || !body.data) return [];
+          const list = Array.isArray(body.data) ? body.data : [body.data];
+          return list.map(q => ({ ...q, type: q.type || t }));
+        })
+      );
+      const merged = new Map();
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        for (const q of r.value) merged.set(`${String(q.type)}:${q.id}`, q);
       }
+      queuedItems = [...merged.values()].sort((a, b) => {
+        const ac = String(a.created_at || ''), bc = String(b.created_at || '');
+        return bc > ac ? 1 : bc < ac ? -1 : Number(b.id) - Number(a.id);
+      });
+      renderPanel();
     } catch { /* fila opcional */ }
     finally { queuedLoading = false; }
   }
@@ -1649,7 +1604,7 @@
     const paramByKind = { torrents: 'torrent_id', usenet: 'usenet_id', webdl: 'web_id' };
     const idParam = paramByKind[item.kind];
     if (!idParam) throw error('Tipo de item não suportado.');
-    const qs = `token=${encodeURIComponent(key)}&${idParam}=${encodeURIComponent(item.id)}&file_id=${encodeURIComponent(file.id)}`;
+    const qs = `token=${encodeURIComponent(key)}&${idParam}=${encodeURIComponent(item.id)}&file_id=${encodeURIComponent(file.id)}&append_name=true`;
     const res = await request(`${API}/${item.kind}/requestdl?${qs}`, `Bearer ${key}`);
     checkHttp(res, 'TorBox');
     const body = JSON.parse(res.responseText);
@@ -2357,6 +2312,8 @@
     const btns = document.createElement('div');
     btns.className = 'tbwd-item-btns';
     const videos = precomputedVideos || videoFilesOf(item.files);
+    const hasVideo = videos.length > 0;
+    const listFiles = hasVideo ? videos : sortFiles(Array.isArray(item.files) ? item.files : []);
     const fileKey = `${item.kind}:${item.id}`;
     let filesBox = null;
     const renderFilesList = () => {
@@ -2365,7 +2322,7 @@
         filesBox.className = 'tbwd-files';
         card.appendChild(filesBox);
       }
-      filesBox.replaceChildren(...videos.map(f => {
+      filesBox.replaceChildren(...listFiles.map(f => {
         const fRow = document.createElement('div');
         fRow.className = 'tbwd-file-row';
         const fName = document.createElement('span');
@@ -2373,16 +2330,14 @@
         fName.textContent = `${baseName(f.name)}${f.size ? ` (${formatBytes(f.size)})` : ''}`;
         const fActs = document.createElement('span');
         fActs.className = 'tbwd-file-acts';
-        fActs.append(
-          miniBtn('▶', b => void openInInfuse(item, b, f, card), 'watch'),
-          miniBtn('Link', b => void copyDirectLink(item, b, f), '', 'link')
-        );
+        if (VIDEO_EXT_RE.test(f.name)) fActs.appendChild(miniBtn('▶', b => void openInInfuse(item, b, f, card), 'watch'));
+        fActs.appendChild(miniBtn('Link', b => void copyDirectLink(item, b, f), '', 'link'));
         fRow.append(fName, fActs);
         return fRow;
       }));
     };
-    if (videos.length > 1) {
-      const packBtn = miniBtn(`▶ Infuse (${videos.length}) ▾`, b => {
+    if (listFiles.length > 1) {
+      const packBtn = miniBtn(hasVideo ? `▶ Infuse (${listFiles.length}) ▾` : `Arquivos (${listFiles.length}) ▾`, b => {
         if (openFilesKeys.has(fileKey)) {
           openFilesKeys.delete(fileKey);
           b.setAttribute('aria-expanded', 'false');
@@ -2393,14 +2348,12 @@
         b.setAttribute('aria-expanded', 'true');
         renderFilesList();
         filesBox.hidden = false;
-      }, 'watch');
+      }, hasVideo ? 'watch' : '');
       packBtn.setAttribute('aria-expanded', openFilesKeys.has(fileKey) ? 'true' : 'false');
       btns.appendChild(packBtn);
-    } else if (videos.length === 1) {
-      btns.append(
-        miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'watch'),
-        miniBtn('Link', b => void copyDirectLink(item, b, videos[0]), '', 'link')
-      );
+    } else if (listFiles.length === 1) {
+      if (hasVideo) btns.appendChild(miniBtn('▶ Infuse', b => void openInInfuse(item, b, null, card), 'watch'));
+      btns.appendChild(miniBtn('Link', b => void copyDirectLink(item, b, listFiles[0]), '', 'link'));
     }
     const canDmm = IS_DMM && item.kind === 'torrents' && HASH40_RE.test(item.hash);
     const mainVid = largestFile(videos);
@@ -2412,7 +2365,7 @@
     card.append(top);
     if (meta.textContent) card.appendChild(meta);
     card.appendChild(btns);
-    if (videos.length > 1 && openFilesKeys.has(fileKey)) renderFilesList();
+    if (listFiles.length > 1 && openFilesKeys.has(fileKey)) renderFilesList();
     return card;
   }
   function syncOrderedChildren(parent, desired) {
@@ -2425,13 +2378,18 @@
       if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
     }
   }
+  const isSeedingTorrent = item => item.kind === 'torrents' && item.ready && item.active && !/paused|stopped/i.test(item.state);
   function fillActiveButtons(entry) {
     const item = entry.item;
     const st = item.state.toLowerCase();
     const nodes = [];
     if (item.kind === 'torrents') {
-      if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b), 'success', 'play'));
-      nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b), '', 'refresh'));
+      if (isSeedingTorrent(item)) {
+        nodes.push(miniBtn('Parar seed', b => void controlDownload('torrents', entry.item.id, 'stop_seeding', b), '', 'pause'));
+      } else {
+        if (/paused|stalled|stopped/.test(st)) nodes.push(miniBtn('Retomar', b => void controlDownload('torrents', entry.item.id, 'resume', b), 'success', 'play'));
+        nodes.push(miniBtn('Reanunciar', b => void controlDownload('torrents', entry.item.id, 'reannounce', b), '', 'refresh'));
+      }
       if (IS_DMM && HASH40_RE.test(item.hash)) nodes.push(buildItemMediaButton(item, entry.card, false));
     } else if (item.kind === 'usenet') {
       const isPaused = /paused|stopped/.test(st);
@@ -2455,17 +2413,22 @@
     for (const item of liveActive) {
       const key = `${item.kind}:${item.id}`;
       seen.add(key);
+      let entry = activeCardMap.get(key);
+      if (entry && entry.item === item) { desired.push(entry.card); continue; }
       const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
       const width = `${pct}%`;
       const eta = formatEta(item.eta);
-      const metaText = [`${pct}%`, formatSpeed(item.speed), eta ? `ETA ${eta}` : '', item.state]
+      const isSeeding = isSeedingTorrent(item);
+      const speedText = item.speed > 0
+        ? formatSpeed(item.speed)
+        : isSeeding && item.uploadSpeed > 0 ? `↑ ${formatSpeed(item.uploadSpeed)}` : '';
+      const metaText = [`${pct}%`, speedText, eta ? `ETA ${eta}` : '', item.state]
         .filter(Boolean).join(' • ');
       const st = item.state.toLowerCase();
-      const isPausedBar = /paused|stalled|stopped/.test(st);
+      const isPausedBar = !isSeeding && /paused|stalled|stopped/.test(st);
       const btnSig = item.kind === 'torrents'
-        ? `t:${isPausedBar ? 1 : 0}:${IS_DMM && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : ''}`
+        ? `t:${isSeeding ? 1 : 0}:${isPausedBar ? 1 : 0}:${IS_DMM && HASH40_RE.test(item.hash) ? item.hash.toLowerCase() : ''}`
         : item.kind === 'usenet' ? `u:${/paused|stopped/.test(st) ? 1 : 0}` : 'w';
-      let entry = activeCardMap.get(key);
       if (!entry) {
         const card = document.createElement('div');
         card.className = 'tbwd-item';
@@ -2558,13 +2521,16 @@
     for (const item of liveReady) {
       const key = `${item.kind}:${item.id}`;
       seen.add(key);
+      let entry = readyCardMap.get(key);
+      if (entry && entry.item === item) { desired.push(entry.card); continue; }
       const exp = formatExpiry(item.expires_at);
       const videos = videoFilesOf(item.files);
-      const sig = `${item.name}|${item.size}|${item.airlocked ? 1 : 0}|${exp && exp.tone !== 'ok' ? exp.text : ''}|${videos.map(f => `${f.id}:${f.size}`).join(',')}`;
-      let entry = readyCardMap.get(key);
+      const sig = `${item.name}|${item.size}|${item.airlocked ? 1 : 0}|${exp && exp.tone !== 'ok' ? exp.text : ''}|${videos.map(f => `${f.id}:${f.size}`).join(',')}|${(item.files || []).length}`;
       if (!entry || entry.sig !== sig) {
-        entry = { card: renderReadyCard(item, false, videos), sig };
+        entry = { card: renderReadyCard(item, false, videos), sig, item };
         readyCardMap.set(key, entry);
+      } else {
+        entry.item = item;
       }
       desired.push(entry.card);
     }
@@ -2610,8 +2576,10 @@
     renderPanel();
     updatePlacement();
     if (keyNow() && !blockedAuth) {
-      void fetchAccountInfo();
-      void fetchQueued();
+      void (async () => {
+        await fetchAccountInfo();
+        void fetchQueued();
+      })();
     }
   }
   function clearPanelCards() {
@@ -2710,6 +2678,7 @@
     if (/^Send .+ to TorBox$/.test(label) || /^Instant TB(?:\s*\(|$)/.test(label)) return true;
     const text = (btn.textContent || '').replace(/\s+/g, ' ').trim();
     if (/^(?:Instant TB(?:\s*\([^)]+\))?|DL with TB(?:\s*\(archive\))?|TB if cached)$/i.test(text)) return true;
+    if (window.location.pathname === '/books' && text === 'TorBox' && btn.closest('[data-testid="audiobooks-results"]')) return true;
     return /^\/hashlist\b/.test(window.location.pathname) && /^(?:TB|TB Download\s*\(\d+\))$/.test(text);
   }
   function schedule(delay = pollDelay()) {
@@ -2761,9 +2730,18 @@
       return API_KEY_RE.test(candidate) ? candidate : '';
     } catch { return ''; }
   }
+  function clearScopedPollKeys() {
+    if (!scopeName) return;
+    GM_deleteValue(scopeName);
+    GM_deleteValue(`${scopeName}_report`);
+    GM_deleteValue(`${scopeName}_api_retry_at`);
+    scopeName = '';
+    scopeKey = '';
+  }
   function syncDmmApiKey(notifyChange = true) {
     const dmmKey = readDmmTorBoxKey();
     if (!dmmKey || dmmKey === keyNow()) return false;
+    clearScopedPollKeys();
     GM_deleteValue(STATE);
     GM_setValue(KEY, dmmKey);
     if (notifyChange) changedSettings();
@@ -2779,6 +2757,7 @@
       return;
     }
     if (key !== keyNow()) {
+      clearScopedPollKeys();
       GM_deleteValue(STATE);
       GM_setValue(KEY, key);
     }
@@ -2786,6 +2765,7 @@
   }
   function forget() {
     if (!confirm('Apagar a chave armazenada? O acompanhamento fica parado até você definir uma nova chave.')) return;
+    clearScopedPollKeys();
     GM_deleteValue(KEY);
     GM_deleteValue(STATE);
     changedSettings();
@@ -3112,11 +3092,20 @@
     return Object.assign(new Error(message), { auth, wait });
   }
   function retryDelay(headers = '', fallback = 60000) {
-    const match = String(headers).match(/^retry-after:\s*(.+)$/im);
-    if (!match) return fallback;
-    const value = match[1].trim();
-    const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-    return Number.isFinite(ms) ? Math.max(1000, ms) : fallback;
+    const str = String(headers);
+    const match = str.match(/^retry-after:\s*(.+)$/im);
+    if (match) {
+      const value = match[1].trim();
+      const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+      if (Number.isFinite(ms)) return Math.max(1000, ms);
+    }
+    const resetMatch = str.match(/^x-ratelimit-reset:\s*(\d+(?:\.\d+)?)$/im);
+    if (resetMatch) {
+      const n = Number(resetMatch[1]);
+      const ms = n > 1e12 ? n - Date.now() : n > 1e9 ? n * 1000 - Date.now() : n * 1000;
+      if (Number.isFinite(ms) && ms > 0) return Math.min(300000, Math.max(1000, ms));
+    }
+    return fallback;
   }
   function gmSend(gmOpts, watchdogMs, msgs = {}) {
     return new Promise((resolve, reject) => {
@@ -3162,29 +3151,37 @@
       headers
     }, 35000);
   }
-  function explicitAuthError(res) {
+  const ACCOUNT_LIMIT_CODES = new Set([
+    'ACTIVE_LIMIT', 'MONTHLY_LIMIT', 'COOLDOWN_LIMIT', 'AIRLOCK_LIMIT_REACHED',
+    'DOWNLOAD_LIMIT_REACHED', 'DAILY_BANDWIDTH_LIMIT_EXCEEDED', 'ASSISTANT_DAILY_LIMIT', 'ASSISTANT_FREE_LIMIT'
+  ]);
+  const AUTH_ERROR_RE = /^(?:NO_AUTH|BAD_TOKEN|INVALID_TOKEN|EXPIRED_TOKEN|INVALID_API_KEY|API_KEY_INVALID|AUTH_ERROR|AUTHENTICATION_ERROR|UNAUTHORIZED)$/;
+  function parseTorBoxError(res) {
     // Só códigos estruturados: texto de páginas de bloqueio não prova chave inválida.
     try {
       const body = JSON.parse(String(res.responseText || ''));
       const code = String(typeof body?.error === 'string' ? body.error
         : body?.error?.code || body?.code || '').toUpperCase();
-      if (code === 'PLAN_RESTRICTED_FEATURE' || code === 'UPGRADE_REQUIRED') return 'PLAN_RESTRICTED_FEATURE';
-      return /^(?:NO_AUTH|BAD_TOKEN|INVALID_TOKEN|EXPIRED_TOKEN|INVALID_API_KEY|API_KEY_INVALID|AUTH_ERROR|AUTHENTICATION_ERROR|UNAUTHORIZED)$/.test(code) ? 'AUTH' : '';
-    } catch { return ''; }
+      const rawDetail = typeof body?.detail === 'string' ? body.detail.trim() : '';
+      return { code, detail: rawDetail && rawDetail.length <= 240 ? rawDetail : '' };
+    } catch { return { code: '', detail: '' }; }
   }
   function checkHttp(res, name) {
-    const authKind = res.status === 403 ? explicitAuthError(res) : '';
-    if (authKind === 'PLAN_RESTRICTED_FEATURE')
+    if (res.status >= 200 && res.status < 300) return;
+    const { code, detail: apiDetail } = parseTorBoxError(res);
+    if ((res.status === 403 || res.status === 500) && (code === 'PLAN_RESTRICTED_FEATURE' || code === 'UPGRADE_REQUIRED'))
       throw error(`${name}: conta no plano gratuito do TorBox (sem acesso à API).`, true);
-    if (res.status === 401 || authKind === 'AUTH')
+    if (res.status === 401 || (res.status === 403 && AUTH_ERROR_RE.test(code)))
       throw error(`${name}: autenticação recusada (HTTP ${res.status}). Verifique a API key.`, true);
     if (res.status === 403)
       throw error(`${name}: acesso bloqueado (HTTP 403); a resposta não confirma uma chave inválida. Nova tentativa automática.`, false, retryDelay(res.responseHeaders));
-    if (res.status === 429)
-      throw Object.assign(error(`${name}: limite temporário de requisições.`, false,
+    if (res.status === 429) {
+      if (ACCOUNT_LIMIT_CODES.has(code))
+        throw error(apiDetail || `${name}: limite da conta atingido (${code}).`);
+      throw Object.assign(error(apiDetail || `${name}: limite temporário de requisições.`, false,
         retryDelay(res.responseHeaders, 61000)), { rateLimited: true });
-    if (res.status < 200 || res.status >= 300)
-      throw error(`${name}: HTTP ${res.status || 'sem resposta'}.`);
+    }
+    throw error(apiDetail ? `${name}: ${apiDetail}` : `${name}: HTTP ${res.status || 'sem resposta'}.`);
   }
   function checkCurrent(key, rev) {
     if (key !== keyNow() || rev !== revision) throw error('Configuração alterada.');
@@ -3202,7 +3199,11 @@
     if (wait > 0) throw Object.assign(error('TorBox: aguardando o limite compartilhado da API.', false, wait), { rateLimited: true });
     const res = await request(url, `Bearer ${key}`);
     checkCurrent(key, rev);
-    if (allowFallback && (res.status === 404 || res.status === 410)) {
+    if (res.status === 404) {
+      if (parseTorBoxError(res).code === 'ITEM_NOT_FOUND') return [];
+      if (allowFallback) throw Object.assign(error('Endpoint unificado indisponível.'), { fallback: true });
+    }
+    if (allowFallback && res.status === 410) {
       throw Object.assign(error('Endpoint unificado indisponível.'), { fallback: true });
     }
     try { checkHttp(res, 'TorBox'); }
@@ -3213,6 +3214,8 @@
     }
     let body;
     try { body = JSON.parse(res.responseText); } catch { throw error('TorBox: resposta inválida.'); }
+    if (body?.success === false && String(body?.error || '').toUpperCase() === 'ITEM_NOT_FOUND') return [];
+    if (body?.success === true && (body.data === null || body.data === undefined)) return [];
     if (body?.success !== true || !Array.isArray(body.data)) {
       const auth = /AUTH|INVALID_API_KEY|UNAUTHORIZED|BAD_TOKEN|PLAN_RESTRICTED_FEATURE|UPGRADE_REQUIRED/i.test(String(body?.error || ''));
       throw error('TorBox: a API não confirmou uma lista válida.', auth);
@@ -3248,7 +3251,7 @@
     const all = new Map();
     for (let page = 0; page < 100; page++) {
       const items = await fetchTorBoxPage(
-        `${API}/${kind}/mylist?bypass_cache=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
+        `${API}/${kind}/mylist?bypass_cache=true&files=true&offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
         key, rev, false
       );
       let added = 0;
@@ -3282,6 +3285,7 @@
       size: Number(item.size) || 0,
       progress: Number(item.progress) || 0,
       speed: Number(item.download_speed) || 0,
+      uploadSpeed: Number(item.upload_speed) || 0,
       eta: Number(item.eta) || 0,
       state: String(item.download_state || ''),
       ready: isReady,
@@ -3305,17 +3309,17 @@
         const st = String(item.download_state || '').toLowerCase();
         const isDead = DEAD_STATE_RE.test(st);
         const createdAt = String(item.created_at || '');
-        if (isReady) readyEntries.push({ item, kind, createdAt });
+        if (isReady) readyEntries.push({ item, kind, createdAt, isReady: true });
         if (!isDead && (item.active === true || (!isReady && item.download_finished !== true && item.active !== false))) {
-          activeEntries.push({ item, kind, createdAt });
+          activeEntries.push({ item, kind, createdAt, isReady });
         }
       }
     }
-    const byNewest = (a, b) => b.createdAt.localeCompare(a.createdAt) || Number(b.item.id) - Number(a.item.id);
+    const byNewest = (a, b) => (b.createdAt > a.createdAt ? 1 : b.createdAt < a.createdAt ? -1 : Number(b.item.id) - Number(a.item.id));
     activeEntries.sort(byNewest);
     readyEntries.sort(byNewest);
     liveActiveSlots = slots;
-    liveActive = activeEntries.slice(0, 8).map(e => normalizeDownloadItem(e.item, e.kind, false));
+    liveActive = activeEntries.slice(0, 8).map(e => normalizeDownloadItem(e.item, e.kind, e.isReady));
     liveReady = readyEntries.slice(0, 5).map(e => normalizeDownloadItem(e.item, e.kind, true));
   }
   async function identity(item, kind, key, rev) {
@@ -3793,7 +3797,7 @@
   const DV_TOKEN = '\\b(dv|dovi|dolby.?vision)\\b';
   const HDR10P_TOKEN = '\\bhdr10(?:\\+|(?:[-._]?plus|p)\\b)';
   // Grupos oficiais do TRaSH Guides (docs/json/{radarr,sonarr}/cf/web-tier-0x e remux-tier-0x,
-  // conferidos em 04/12/2026). O Sonarr não define Remux Tier 3.
+  // conferidos em 28/12/2026). O Sonarr não define Remux Tier 3.
   const TRASH = {
     web: {
       label: 'WEB-DL', token: '\\bweb.?dl\\b',
@@ -3802,7 +3806,7 @@
           1: ['abbie', 'ajp69', 'apex', 'paxa', 'pexa', 'xepa', 'blutonium', 'byndr', 'cmrg', 'crfw', 'crud', 'flux',
             'gnome', 'hone', 'kings', 'kitsune', 'madsky', 'nosivid', 'ntb', 'ntg', 'rawr', 'sic', 'tepes', 'thefarm',
             'zorosenpai'],
-          2: ['db', 'flights', 'miu', 'monkee', 'mzabi', 'phoenix', 'playweb', 'sbr', 'smurf', 'tommy', 'xebec',
+          2: ['chortle', 'db', 'flights', 'miu', 'monkee', 'mzabi', 'phoenix', 'playweb', 'sbr', 'smurf', 'tommy', 'xebec',
             '4kbec', 'cebex'],
           3: ['bloom', 'dooky', 'fiend', 'gnomission', 'ninjacentral', 'npms', 'roccat', 'sigma', 'slignome', 'swaglander']
         },
@@ -3833,7 +3837,7 @@
       }
     }
   };
-  const NATIVE_CHIP_BASE = 'cursor-pointer rounded border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
+  const NATIVE_CHIP_BASE = 'min-h-6 cursor-pointer rounded border px-2 py-0.5 text-xs whitespace-nowrap transition-colors';
   const FILTER_ROUTE = /^\/(movie|show|anime)\//;
   const MORE_RESULTS_COOLDOWN = 2100;
   const AUTO_MORE_TOAST_GRACE = 350;
@@ -3888,7 +3892,7 @@
   let sharedTb = initPrefs.tb;
   let tbSyncedInput = null;
   let syncingQuery = false;
-  const mediaKey = () => window.location.pathname.replace(USENET_PATH_RE, '').toLowerCase();
+  const mediaKey = () => window.location.pathname.replace(/\/(?:usenet|http)\/?$/, '').toLowerCase();
 
   function tierToken(fmt, tier, show) {
     // O lookup de grupo exige hífen antes do nome, com espaços opcionais ("- HONE)"): evita falsos positivos com
@@ -4082,9 +4086,11 @@
     apply(fChips.hdr10p, state.hdr === 'hdr10p', state.hdr === 'hdr10p' ? 'HDR10+ ✓' : 'HDR10+');
   }
   function placeAvailability() {
+    if (fMode !== 'torrents' || !fGroup?.isConnected) return;
+    if (fGroup.nextElementSibling?.querySelector?.('button[aria-pressed][title="Show only results cached in TorBox"]:not(.tbwd-chip)')) return;
     // Move (sem copiar) o grupo nativo de cache do DMM (TB ✓ etc.) para logo após os nossos
     // chips. É um deslocamento dentro do mesmo pai, então o React do DMM segue dono do nó.
-    const group = fMode === 'torrents' ? nativeTbChip()?.parentElement : null;
+    const group = nativeTbChip()?.parentElement;
     if (group && fGroup.nextElementSibling !== group) fHost.insertBefore(group, fGroup.nextSibling);
   }
   function findTokenBar(input = queryInput()) {
@@ -4212,10 +4218,18 @@
     autoMorePath = '';
     resetAutoMore();
   }
+  function autoMoreScope() {
+    if (!window.location.search) return window.location.pathname;
+    const p = new URLSearchParams(window.location.search);
+    p.delete('tab');
+    p.sort();
+    const qs = p.toString();
+    return qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+  }
   function ensureFilterBar() {
     if (!IS_DMM) return;
     let mode = null, host = null, qInput = null;
-    if (FILTER_ROUTE.test(window.location.pathname)) {
+    if (FILTER_ROUTE.test(window.location.pathname) && !HTTP_PATH_RE.test(window.location.pathname)) {
       qInput = queryInput();
       const bar = findTokenBar(qInput);
       if (bar) { mode = isUsenetPath() ? 'usenet' : 'torrents'; host = bar; }
@@ -4259,12 +4273,13 @@
       }
     }
     if (mode === 'torrents') {
-      if (window.location.pathname !== autoMorePath) {
+      const scope = autoMoreScope();
+      if (scope !== autoMorePath) {
         if (hasVisitedTorrents) {
           for (const el of document.querySelectorAll('[role="status"]')) seenToasts.add(el);
         }
         hasVisitedTorrents = true;
-        autoMorePath = window.location.pathname;
+        autoMorePath = scope;
         resetAutoMore();
       }
       autoClickShowMore();
@@ -4278,7 +4293,7 @@
     style.textContent = `
       .tbwd-chip {
         box-sizing:border-box; appearance:none; -webkit-appearance:none; margin:0;
-        display:inline-flex; align-items:center; justify-content:center;
+        display:inline-flex; align-items:center; justify-content:center; min-height:24px;
         border-radius:.25rem; border:1px solid transparent; padding:2px 8px;
         font:400 12px/1rem ui-sans-serif,system-ui,sans-serif; white-space:nowrap; cursor:pointer;
         user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
@@ -4349,11 +4364,12 @@
         if (fMode === 'torrents') sharedTb = false;
         setTimeout(queue, 50);
       } else {
-        const native = nativeTbChip();
-        const availChip = native?.parentElement?.contains(event.target)
-          ? event.target.closest?.('button[aria-pressed]:not(.tbwd-chip)') : null;
-        if (availChip) sharedTb = availChip === native ? native.getAttribute('aria-pressed') !== 'true' : false;
-        else if (isDmmTorBoxAction(event.target)) boostPolling();
+        const availChip = event.target?.closest?.('button[aria-pressed][title^="Show only results cached in "]:not(.tbwd-chip)');
+        if (availChip) {
+          sharedTb = availChip.title === 'Show only results cached in TorBox'
+            ? availChip.getAttribute('aria-pressed') !== 'true'
+            : false;
+        } else if (isDmmTorBoxAction(event.target)) boostPolling();
       }
     }, true);
     document.addEventListener('pointerdown', event => {
