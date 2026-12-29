@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DMM × TorBox Enhanced
 // @namespace    kelvin.torbox.webdav
-// @version      1.1.0
+// @version      1.1.1
 // @homepageURL  https://github.com/XkelvinX/DMM-X-TorBox-Refresh
 // @updateURL    https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js
@@ -45,6 +45,17 @@
  * Primeira configuração: um refresh para sincronizar os arquivos já prontos.
  * Depois: novos arquivos disponíveis, inclusive os concluídos fora desta aba.
  * O refresh do servidor não força a varredura da biblioteca do Infuse.
+ *
+ * 1.1.1:
+ *   - Move o botão circular flutuante (#tbwd-control) para o canto inferior direito no DMM
+ *     (right: 12px; bottom: 8px) e no TorBox (right: 10px), deixando livres Instant TB (Torrents),
+ *     TorBox/NZB (Usenet) e a pílula nativa FloatingLibraryIndicator no desktop, com painel
+ *     alinhado pela borda direita do botão.
+ *   - Adiciona espaçamento inferior via CSS no DMM mobile/horizontal (56px + safe-area) para
+ *     que o último card da lista role completamente acima do círculo sem criar nó extra no DOM.
+ *   - Remove código legado de ancoragem em FloatingLibraryIndicator e otimiza autoClickShowMore():
+ *     checa [data-testid="search-source-progress"] antes de varrer botões e zera a espera de
+ *     350 ms por toast em telas <= 639 px (onde o DMM não exibe toasts de contagem).
  *
  * 1.1.0:
  *   - Alinha integralmente ao DMM atual (28/12/2026, main 5d3141b):
@@ -213,14 +224,14 @@
  *   - Evita varredura de botões durante o cooldown já agendado em autoClickShowMore() e usa
  *     GM_setClipboard como caminho rápido ao copiar diagnósticos.
  *
- * Revalidado em 28/12/2026:
+ * Revalidado em 29/12/2026:
  *   - DMM v4.0.1 (main 5d3141b; Tailwind v4.3.3; HttpStreams/ResolutionTokens/ReleaseSelects/
  *     TrackLanguageSelect/SearchControls/AvailabilityTokens/UsenetReleases/CacheAction/books/mediainfo).
  *   - TorBox API v1 (https://api.torbox.app/openapi.json), AI Skills e WebDAV /refresh
  *     (https://support.torbox.app/en/articles/14662867-torbox-webdav).
  *   - TRaSH Guides (51ee012, 27/12/2026).
  *   - wBlock 4.0.2 (d2695f5; cache iOS 256 KB/script, storage 1 MB/script).
- * Endpoints preservados; círculo independente no celular e acima do nativo visível.
+ * Endpoints preservados; círculo independente no canto inferior direito com espaçador mobile.
  * HTTP 429 RATE_LIMIT_EXCEEDED pausa torrents, Usenet e WebDL entre abas do userscript.
  * Contador: arquivos conhecidos; + indica arquivos ainda não enumerados.
  */
@@ -228,7 +239,7 @@
   'use strict';
   if (window.top !== window.self) return;
   // Fonte única: @version do cabeçalho. O literal só é usado se GM_info não existir.
-  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.1.0';
+  const SCRIPT_VERSION = (typeof GM_info === 'object' && GM_info?.script?.version) || '1.1.1';
   const SCRIPT_TITLE = 'DMM × TorBox Enhanced';
   const API = 'https://api.torbox.app/v1/api';
   const DAV = 'https://webdav.torbox.app/refresh';
@@ -277,7 +288,6 @@
   const FINISH_WINDOW = 60000;
   const STATE_LIMIT = 900000;
   const IS_DMM = /^(www\.)?debridmediamanager\.com$/.test(window.location.hostname);
-  const ANCHOR_SELECTOR = 'button[aria-label="Refresh library"]';
 
   // ---------------------------------------------------------------- Estados
   const S = Object.freeze({
@@ -330,10 +340,7 @@
   let scopeKey = '';
   let scopeName = '';
   let lastUiAt = 0;
-  let anchor = null;
-  let anchorBtn = null;
   let cachedPrefs = null;
-  let anchorObserver = null;
   let layoutFrame = 0;
   let focusSettleA = 0;
   let focusSettleB = 0;
@@ -424,38 +431,14 @@
     return { left: offsetLeft, top: offsetTop, width, height, layoutW, layoutH, shifted, kbOpen };
   }
   function buttonLayout(vp = viewportMetrics()) {
-    let baseLeft = IS_DMM ? 16 : 10;
-    let anchorBottom = null;
-    if (IS_DMM) {
-      // No celular, o DMM oculta o indicador nativo. A posição base é independente.
-      if (!anchorBtn?.isConnected) anchorBtn = document.querySelector(ANCHOR_SELECTOR);
-      const target = anchorBtn?.closest('.fixed') || null;
-      if (target !== anchor) {
-        anchorObserver?.disconnect();
-        anchor = target || null;
-        if (anchor) anchorObserver?.observe(anchor);
-      }
-      if (anchor && anchor.getClientRects().length) {
-        if (anchor.style.getPropertyValue('bottom') !== '4px' ||
-            anchor.style.getPropertyPriority('bottom') !== 'important')
-          anchor.style.setProperty('bottom', '4px', 'important');
-        const css = getComputedStyle(anchor);
-        const bottom = parseFloat(css.bottom);
-        const cssLeft = parseFloat(css.left);
-        if (css.position === 'fixed' && Number.isFinite(bottom)) {
-          if (Number.isFinite(cssLeft)) baseLeft = cssLeft;
-          anchorBottom = Math.round(bottom + anchor.getBoundingClientRect().height + 8);
-        }
-      }
-    }
+    const baseRight = IS_DMM ? 12 : 10;
     if (!vp.shifted) {
       return {
         style: {
-          left: `${Math.round(baseLeft)}px`,
-          right: 'auto',
+          left: 'auto',
+          right: `${baseRight}px`,
           top: 'auto',
-          bottom: anchorBottom !== null ? `${anchorBottom}px`
-            : IS_DMM ? '4px' : 'calc(110px + env(safe-area-inset-bottom, 0px))'
+          bottom: IS_DMM ? '8px' : 'calc(110px + env(safe-area-inset-bottom, 0px))'
         },
         top: null,
         left: null
@@ -464,11 +447,11 @@
     // Com teclado virtual, zoom ou rolagem do visualViewport, ancora por top/left no espaço visual.
     const btnH = button?.offsetHeight || 36;
     const btnW = button?.offsetWidth || 36;
-    const bottomGap = vp.kbOpen ? 8 : anchorBottom !== null ? anchorBottom : IS_DMM ? 4 : 110;
+    const bottomGap = vp.kbOpen ? 8 : IS_DMM ? 8 : 110;
     const minTop = vp.top + 8;
     const btnTop = Math.round(Math.max(minTop, vp.top + vp.height - btnH - bottomGap));
-    const maxLeft = Math.max(vp.left + 8, vp.left + vp.width - btnW - 8);
-    const btnLeft = Math.round(Math.min(Math.max(vp.left + 8, vp.left + baseLeft), maxLeft));
+    const minLeft = vp.left + 8;
+    const btnLeft = Math.round(Math.max(minLeft, vp.left + vp.width - btnW - baseRight));
     return {
       style: {
         left: `${btnLeft}px`,
@@ -510,14 +493,12 @@
   }
   function watchPlacement() {
     if (typeof ResizeObserver === 'function') {
-      anchorObserver = new ResizeObserver(queuePlacement);
-      if (anchor) anchorObserver.observe(anchor);
       const sizeObserver = new ResizeObserver(queuePlacement);
       sizeObserver.observe(button);
       if (panel) sizeObserver.observe(panel);
     }
     if (IS_DMM) {
-      // Observador único em document.body: reposiciona o balão e sincroniza a barra de filtros,
+      // Observador único em document.body: sincroniza a barra de filtros,
       // ignorando mutações exclusivas da nossa própria interface.
       const isOwnUiNode = node => !!node && (
         node === button || button?.contains(node) ||
@@ -532,23 +513,10 @@
         (record.addedNodes.length > 0 || record.removedNodes.length > 0) &&
         listHasOnlyOwn(record.addedNodes) && listHasOnlyOwn(record.removedNodes)
       );
-      const hasAnchorInList = list => {
-        for (const node of list) {
-          if (node.nodeType === 1 && !isOwnUiNode(node) &&
-              (node.matches?.(ANCHOR_SELECTOR) || node.querySelector?.(ANCHOR_SELECTOR))) return true;
-        }
-        return false;
-      };
       new MutationObserver(records => {
-        let placementChanged = !!anchor && !anchor.isConnected;
-        let pageChanged = false;
         for (const record of records) {
-          if (isOwnRecord(record)) continue;
-          pageChanged = true;
-          if (!placementChanged && !anchor?.isConnected && hasAnchorInList(record.addedNodes)) placementChanged = true;
+          if (!isOwnRecord(record)) { dmmFilterQueue?.(); return; }
         }
-        if (placementChanged) queuePlacement();
-        if (pageChanged) dmmFilterQueue?.();
       }).observe(document.body, { childList: true, subtree: true });
     }
     window.addEventListener('resize', queuePlacement);
@@ -2202,6 +2170,7 @@
       anchorTop = rect.top;
       anchorLeft = rect.left;
     }
+    const anchorRight = anchorLeft + (button.offsetWidth || 36);
     const minTop = Math.round(vp.top + 8);
     const aboveBottom = Math.round(anchorTop - 8);
     const rawAvail = aboveBottom - minTop;
@@ -2214,7 +2183,7 @@
     const panelH = panel.offsetHeight || maxH;
     const minLeft = Math.round(vp.left + 8);
     const maxLeft = Math.max(minLeft, Math.round(vp.left + vp.width - panelW - 8));
-    const panelLeft = Math.round(Math.min(Math.max(minLeft, anchorLeft), maxLeft));
+    const panelLeft = Math.round(Math.min(Math.max(minLeft, anchorRight - panelW), maxLeft));
     const panelTop = Math.round(Math.max(minTop, aboveBottom - panelH));
     setStyle(panel, 'left', `${panelLeft}px`);
     setStyle(panel, 'right', 'auto');
@@ -3069,6 +3038,7 @@
       #tbwd-panel .tbwd-pref-row { display:grid; grid-template-columns:110px 1fr; align-items:center; gap:6px; font-size:11px; color:#d1d5db; }
       #tbwd-panel .tbwd-pref-check { display:flex; align-items:center; gap:6px; font-size:12px; color:#d1d5db; cursor:pointer; }
       #tbwd-panel[hidden], #tbwd-panel [hidden] { display:none; }
+      ${IS_DMM ? '@media(max-width:639.98px),(max-height:479.98px) { body { padding-bottom:calc(56px + env(safe-area-inset-bottom, 0px)); } }' : ''}
     `;
     (document.head || document.documentElement).appendChild(style);
     button.id = 'tbwd-control';
@@ -4161,10 +4131,10 @@
       return;
     }
     if (autoMoreTimer && Date.now() < autoMoreNextAt) return;
+    if (document.querySelector('[data-testid="search-source-progress"]')) return;
     const btn = findShowMoreButton();
-    const loading = !!document.querySelector('[data-testid="search-source-progress"]');
     if (!btn) {
-      if (!loading && (autoMoreBaseCount >= 0 || autoMoreToastless || document.querySelector('[data-testid="no-torrents"], [data-testid="anime-no-torrents"]'))) {
+      if (autoMoreBaseCount >= 0 || autoMoreToastless || document.querySelector('[data-testid="no-torrents"], [data-testid="anime-no-torrents"]')) {
         resetAutoMore();
         autoMoreDone = true;
       }
@@ -4172,16 +4142,18 @@
     }
     if (btn.dataset.tbwdClicked) return;
     if (autoMoreBaseCount < 0 && !autoMoreToastless) {
-      if (loading) return;
       // No celular (<= 639 px), o DMM suprime o toast de contagem (showSearchCounts() = false).
-      // Aguarda breve janela de graça para toasts assíncronos e, sem toast, pagina por páginas.
-      if (!autoMoreSeenBtnAt) autoMoreSeenBtnAt = Date.now();
-      const graceLeft = autoMoreSeenBtnAt + AUTO_MORE_TOAST_GRACE - Date.now();
-      if (graceLeft > 0) {
-        scheduleAutoMore(graceLeft);
-        return;
+      if (window.matchMedia?.('(max-width: 639px)')?.matches) {
+        autoMoreToastless = true;
+      } else {
+        if (!autoMoreSeenBtnAt) autoMoreSeenBtnAt = Date.now();
+        const graceLeft = autoMoreSeenBtnAt + AUTO_MORE_TOAST_GRACE - Date.now();
+        if (graceLeft > 0) {
+          scheduleAutoMore(graceLeft);
+          return;
+        }
+        autoMoreToastless = true;
       }
-      autoMoreToastless = true;
     }
     const isAnime = /^\/anime\//.test(window.location.pathname);
     const step = isAnime ? 50 : 100;

@@ -21,7 +21,7 @@ Built specifically for **iOS Safari (wBlock 4.0.2)** and desktop userscript mana
 - **TRaSH Guides, Dolby Vision & HDR10+ Filter Chips (Torrents + Usenet Sync)**:
   Adds native-height (`min-h-6`, 24 px) **`WEB-DL ▾`**, **`Remux ▾`** (with official Radarr/Sonarr TRaSH Guides Tiers 1, 2, 3, 1–2, and 1–3, including `chortle` in Radarr WEB Tier 02), **`Dolby Vision`**, and **`HDR10+`** (mutually exclusive with Dolby Vision) chips at the start of the DMM filter bar—alongside DMM's native resolution/language/release filters and followed immediately by **`TB ✓`**. Defaults to **`WEB-DL: T1` + `Dolby Vision` + `TB ✓`** on load, synchronizes bidirectionally between **Torrents** and **Usenet**, and stays cleanly out of the **HTTP Streams** (`/http`) tab while preserving your active filters when switching tabs.
 - **Auto-Load All Releases (>3,000 Torrents)**:
-  Automatically clicks **`Show More Results`** when opening a title's Torrents tab (and resets when switching `?episode=` in shows/anime, ignoring `?tab=`) until more than 3,000 unique torrents are found (or until all available pages finish loading)—working both on desktop and on mobile viewports (`<= 639px`) where DMM suppresses count toasts—skipping intermediate cache-check waits within the 100/page bound while respecting DMM's 2.1s rate-limit window, pausing in hidden tabs, and stopping automatically on error banners.
+  Automatically clicks **`Show More Results`** when opening a title's Torrents tab (and resets when switching `?episode=` in shows/anime, ignoring `?tab=`) until more than 3,000 unique torrents are found (or until all available pages finish loading)—starting immediately on mobile viewports (`<= 639px`) where DMM suppresses count toasts, skipping intermediate cache-check waits and button scans while loading, respecting DMM's 2.1s rate-limit window, pausing in hidden tabs, and stopping automatically on error banners.
 - **Zero-Touch API Key Sync from DMM**:
   If you have already connected your TorBox account in Debrid Media Manager (`localStorage['tb:apiKey']`), the userscript automatically imports your API key on first load, tracks account switches, cleans up orphaned per-key polling records (respecting wBlock 4.0.2 iOS storage budgets), and shares the key across `debridmediamanager.com` and `torbox.app`.
 - **Automatic WebDAV Refresh for Infuse (Unified Polling + WebDL)**:
@@ -36,7 +36,7 @@ Built specifically for **iOS Safari (wBlock 4.0.2)** and desktop userscript mana
 - **Cross-Tab Coordination & Battery-Friendly Lifecycle**:
   Uses cooperative cross-tab leases so multiple open DMM/TorBox tabs never duplicate API requests or WebDAV refreshes. Runs only while the tab is visible (with a 60-second grace window to finish an already-started cycle when switching apps on iOS).
 - **Native DMM Dark UI**:
-  Renders a compact, non-intrusive circular floating control positioned cleanly above DMM's native `Refresh library` indicator (or safely clear of TorBox's bottom dock), and dynamically tracks `window.visualViewport` (`height`, `width`, `offsetTop`/`offsetLeft`, `scroll`, and focus stabilization) so both the floating button and panel stay anchored and resized above the virtual keyboard on iOS Safari/mobile with anti-auto-zoom touch inputs and scroll containment (`overscroll-behavior: contain`).
+  Renders a compact, non-intrusive circular floating control anchored in the bottom-right corner—keeping `Instant TB` (Torrents), `TorBox`/`NZB` (Usenet), and DMM's desktop `Refresh library` indicator unobstructed—with a CSS-only mobile footer spacer (`56px + safe-area`) so the last card scrolls fully above the circle, and dynamically tracks `window.visualViewport` (`height`, `width`, `offsetTop`/`offsetLeft`, `scroll`, and focus stabilization) so both the floating button and right-aligned panel stay anchored and resized above the virtual keyboard on iOS Safari/mobile with anti-auto-zoom touch inputs and scroll containment (`overscroll-behavior: contain`).
 
 ---
 
@@ -47,7 +47,7 @@ Built specifically for **iOS Safari (wBlock 4.0.2)** and desktop userscript mana
 2. Open the **[raw userscript URL](https://raw.githubusercontent.com/XkelvinX/DMM-X-TorBox-Refresh/main/DMMTorBox-Refresh.user.js)** in Safari or add it inside the wBlock app under **Userscripts**.
 3. Open **[debridmediamanager.com](https://debridmediamanager.com/)**:
    - If you are already logged into TorBox on DMM, your API key is detected automatically!
-   - Otherwise, tap the circular floating button in the bottom-left corner and select **Definir/trocar API key** to paste your TorBox API key.
+   - Otherwise, tap the circular floating button in the bottom-right corner and select **Definir/trocar API key** to paste your TorBox API key.
 
 ### Desktop (Chrome / Firefox / Edge / macOS Safari)
 1. Install **Tampermonkey** or **Violentmonkey**.
